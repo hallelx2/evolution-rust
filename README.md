@@ -27,6 +27,8 @@ Environment:
 - `EVOLUTION_BASE_URL` / `EVOLUTION_API_KEY` — required when `WHATSAPP_ENGINE=evolution`
 - `BOOTSTRAP_SECRET` — optional; enables `POST /api/bootstrap` on an empty database
 - `MCP_SERVICE_SECRET` — optional; when set, `POST /mcp` also requires `X-Evolution-Service-Secret`
+- `WORKER_DISABLED` — set to `1` to skip the paced outbound worker
+- `WORKER_ERROR_SPIKE_THRESHOLD` — consecutive send errors that open the per-instance circuit breaker (default `3`)
 
 MCP clients POST JSON-RPC to `/mcp` with a scoped bearer token. Direct origin
 access can omit the service secret; the Cloudflare Worker always sends it.

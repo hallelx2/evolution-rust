@@ -3,7 +3,9 @@
 mod auth;
 mod error;
 mod mcp;
+mod outreach_routes;
 mod routes;
+pub mod worker;
 
 use std::sync::Arc;
 
@@ -43,7 +45,7 @@ impl AppState {
         }
     }
 
-    async fn engine_ready(&self, engine_name: &str) {
+    pub(crate) async fn engine_ready(&self, engine_name: &str) {
         if let Some(mock) = &self.mock_engine {
             mock.seed_instance(engine_name, "open").await;
         }
@@ -51,13 +53,13 @@ impl AppState {
 }
 
 pub fn app(state: AppState) -> Router {
-    let authenticated =
-        routes::api_router()
-            .merge(mcp::router())
-            .layer(middleware::from_fn_with_state(
-                state.clone(),
-                auth::require_auth,
-            ));
+    let authenticated = routes::api_router()
+        .merge(outreach_routes::api_router())
+        .merge(mcp::router())
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::require_auth,
+        ));
     routes::public_router()
         .merge(authenticated)
         .with_state(state)

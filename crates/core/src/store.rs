@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde_json::json;
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
 use std::str::FromStr;
 
@@ -21,10 +21,14 @@ pub struct Store {
 
 impl Store {
     pub async fn connect(database_url: &str) -> Result<Self> {
-        let options = SqliteConnectOptions::from_str(database_url)
+        let mut options = SqliteConnectOptions::from_str(database_url)
             .map_err(CoreError::Database)?
             .create_if_missing(true)
-            .foreign_keys(true);
+            .foreign_keys(true)
+            .busy_timeout(std::time::Duration::from_secs(5));
+        if !database_url.contains(":memory:") {
+            options = options.journal_mode(SqliteJournalMode::Wal);
+        }
         let max_connections = if database_url.contains(":memory:") {
             1
         } else {
@@ -695,11 +699,11 @@ impl Store {
     }
 }
 
-fn parse_id<T: FromStr>(raw: String) -> Result<T> {
+pub(crate) fn parse_id<T: FromStr>(raw: String) -> Result<T> {
     T::from_str(&raw).map_err(|_| CoreError::Invalid("invalid id in database".into()))
 }
 
-fn parse_time(raw: String) -> Result<DateTime<Utc>> {
+pub(crate) fn parse_time(raw: String) -> Result<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(&raw)
         .map(|dt| dt.with_timezone(&Utc))
         .map_err(|_| CoreError::Invalid("invalid timestamp in database".into()))
@@ -780,9 +784,44 @@ fn audit_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<AuditLog> {
     })
 }
 
-fn is_unique_violation(err: &sqlx::Error) -> bool {
+pub(crate) fn is_unique_violation(err: &sqlx::Error) -> bool {
     match err {
         sqlx::Error::Database(db) => db.message().contains("UNIQUE"),
         _ => false,
+    }
+}
+
+/// Well-known actor id used by the background outbound worker.
+pub const WORKER_ACTOR_ID: &str = "00000000-0000-4000-8000-000000000003";
+
+impl Store {
+    pub async fn append_system_audit(
+        &self,
+        organization_id: OrganizationId,
+        tenant_id: Option<TenantId>,
+        action: &str,
+        resource_type: &str,
+        resource_id: Option<String>,
+        details: serde_json::Value,
+    ) -> Result<AuditLog> {
+        let actor = AuthContext {
+            token_id: parse_id(WORKER_ACTOR_ID.to_string())?,
+            scope: match tenant_id {
+                Some(tenant_id) => AuthScope::Tenant {
+                    organization_id,
+                    tenant_id,
+                },
+                None => AuthScope::Overseer { organization_id },
+            },
+        };
+        self.append_audit(
+            &actor,
+            action,
+            resource_type,
+            resource_id,
+            tenant_id,
+            details,
+        )
+        .await
     }
 }

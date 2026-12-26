@@ -51,6 +51,11 @@ typed_id!(TokenId);
 typed_id!(AuditLogId);
 typed_id!(ContactNoteId);
 typed_id!(StagedSendId);
+typed_id!(CampaignId);
+typed_id!(CampaignRecipientId);
+typed_id!(CampaignStepId);
+typed_id!(CalendarSlotId);
+typed_id!(OutboundJobId);
 
 #[cfg(test)]
 mod tests {

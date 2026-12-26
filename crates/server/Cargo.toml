@@ -11,6 +11,7 @@ description = "HTTP control plane with scoped auth, tenant isolation, and audit 
 axum.workspace = true
 chrono.workspace = true
 evolution-core.workspace = true
+rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
