@@ -31,3 +31,9 @@ jobs:
         run: |
           rustup target add wasm32-unknown-unknown
           cargo check --manifest-path crates/mcp-worker/Cargo.toml --target wasm32-unknown-unknown
+      - name: native whatsapp-rust feature
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsqlite3-dev pkg-config
+          cargo clippy -p evolution-core -p evolution-server --features native-whatsapp-rust --all-targets -- -D warnings
+          cargo test -p evolution-core --features native-whatsapp-rust

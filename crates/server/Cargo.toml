@@ -29,6 +29,10 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 
+[features]
+default = []
+native-whatsapp-rust = ["evolution-core/native-whatsapp-rust"]
+
 [dev-dependencies]
 hex.workspace = true
 hmac.workspace = true

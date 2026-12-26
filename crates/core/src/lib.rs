@@ -20,8 +20,9 @@ pub use anti_ban::{
 pub use auth::{generate_token, hash_token};
 pub use calendar::{CalendarSlot, CalendarSlotStatus, PlanSlotInput};
 pub use engine::{
-    Chat, EngineError, EvolutionAdapter, InstanceStatus, Message, MockEngine, PairingQr,
-    SendTextRequest, SentMessage, WhatsAppEngine,
+    select_engine_from_env, Chat, EngineError, EngineKind, EngineSelection, EvolutionAdapter,
+    InstanceStatus, Message, MockEngine, NativeTransport, PairingQr, SendTextRequest, SentMessage,
+    SimulatedTransport, WhatsAppEngine, WhatsappRustEngine,
 };
 pub use error::{CoreError, Result};
 pub use ids::{
