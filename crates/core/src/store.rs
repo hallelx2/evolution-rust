@@ -13,8 +13,8 @@ use crate::ids::{
 };
 use crate::inbox::WebhookInstanceAuth;
 use crate::models::{
-    AuditLog, AuthContext, AuthScope, ContactNote, IssuedToken, Organization, ScopeKind,
-    ScopedToken, StagedSend, StagedSendStatus, Tenant, WhatsAppInstance,
+    AuditLog, AuditLogFilter, AuthContext, AuthScope, ContactNote, IssuedToken, Organization,
+    ScopeKind, ScopedToken, StagedSend, StagedSendStatus, Tenant, TokenMetadata, WhatsAppInstance,
 };
 
 const AUTH_CACHE_CAPACITY: usize = 4096;
@@ -124,25 +124,39 @@ impl Store {
         name: &str,
         engine_name: &str,
     ) -> Result<WhatsAppInstance> {
+        self.insert_instance_with_kind(organization_id, tenant_id, name, engine_name, "mock")
+            .await
+    }
+
+    pub async fn insert_instance_with_kind(
+        &self,
+        organization_id: OrganizationId,
+        tenant_id: TenantId,
+        name: &str,
+        engine_name: &str,
+        engine_kind: &str,
+    ) -> Result<WhatsAppInstance> {
         let instance = WhatsAppInstance {
             id: InstanceId::new(),
             organization_id,
             tenant_id,
             name: name.to_string(),
             engine_name: engine_name.to_string(),
+            engine_kind: engine_kind.to_string(),
             status: "unknown".to_string(),
             created_at: Utc::now(),
         };
         sqlx::query(
             "INSERT INTO whatsapp_instances
-             (id, organization_id, tenant_id, name, engine_name, status, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+             (id, organization_id, tenant_id, name, engine_name, engine_kind, status, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(instance.id.to_string())
         .bind(instance.organization_id.to_string())
         .bind(instance.tenant_id.to_string())
         .bind(&instance.name)
         .bind(&instance.engine_name)
+        .bind(&instance.engine_kind)
         .bind(&instance.status)
         .bind(instance.created_at.to_rfc3339())
         .execute(&self.pool)
@@ -151,33 +165,62 @@ impl Store {
     }
 
     pub async fn issue_token(&self, scope: AuthScope) -> Result<IssuedToken> {
+        self.issue_token_named(scope, "token", None).await
+    }
+
+    pub async fn issue_token_named(
+        &self,
+        scope: AuthScope,
+        name: &str,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<IssuedToken> {
         self.assert_scope_exists(scope).await?;
         let raw_token = generate_token();
+        let token_prefix = token_prefix(&raw_token);
         let record = ScopedToken {
             id: TokenId::new(),
             token_hash: hash_token(&raw_token),
             scope,
+            name: if name.trim().is_empty() {
+                "token".into()
+            } else {
+                name.trim().to_string()
+            },
+            token_prefix: token_prefix.clone(),
             created_at: Utc::now(),
+            expires_at,
+            last_used_at: None,
             revoked_at: None,
         };
-        let (kind, tenant_id) = match scope {
-            AuthScope::Overseer { .. } => (ScopeKind::Overseer, None),
-            AuthScope::Tenant { tenant_id, .. } => (ScopeKind::Tenant, Some(tenant_id)),
+        let (kind, tenant_id, instance_id) = match scope {
+            AuthScope::Overseer { .. } => (ScopeKind::Overseer, None, None),
+            AuthScope::Tenant { tenant_id, .. } => (ScopeKind::Tenant, Some(tenant_id), None),
+            AuthScope::Instance {
+                tenant_id,
+                instance_id,
+                ..
+            } => (ScopeKind::Instance, Some(tenant_id), Some(instance_id)),
         };
         sqlx::query(
             "INSERT INTO scoped_tokens
-             (id, token_hash, scope_kind, organization_id, tenant_id, created_at, revoked_at)
-             VALUES (?, ?, ?, ?, ?, ?, NULL)",
+             (id, token_hash, scope_kind, organization_id, tenant_id, instance_id,
+              name, token_prefix, created_at, expires_at, last_used_at, revoked_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)",
         )
         .bind(record.id.to_string())
         .bind(&record.token_hash)
         .bind(match kind {
             ScopeKind::Overseer => "overseer",
             ScopeKind::Tenant => "tenant",
+            ScopeKind::Instance => "instance",
         })
         .bind(scope.organization_id().to_string())
         .bind(tenant_id.map(|id| id.to_string()))
+        .bind(instance_id.map(|id| id.to_string()))
+        .bind(&record.name)
+        .bind(&record.token_prefix)
         .bind(record.created_at.to_rfc3339())
+        .bind(expires_at.map(|ts| ts.to_rfc3339()))
         .execute(&self.pool)
         .await?;
         Ok(IssuedToken { record, raw_token })
@@ -192,7 +235,7 @@ impl Store {
             return Ok(cached);
         }
         let row = sqlx::query(
-            "SELECT id, scope_kind, organization_id, tenant_id, revoked_at
+            "SELECT id, scope_kind, organization_id, tenant_id, instance_id, revoked_at, expires_at
              FROM scoped_tokens WHERE token_hash = ?",
         )
         .bind(&token_hash)
@@ -205,6 +248,13 @@ impl Store {
         if revoked_at.is_some() {
             self.invalidate_auth_hash(&token_hash);
             return Err(CoreError::Unauthorized);
+        }
+        let expires_at: Option<String> = row.try_get("expires_at")?;
+        if let Some(expires_at) = expires_at {
+            if parse_time(expires_at)? <= Utc::now() {
+                self.invalidate_auth_hash(&token_hash);
+                return Err(CoreError::Unauthorized);
+            }
         }
         let token_id = parse_id::<TokenId>(row.try_get::<String, _>("id")?)?;
         let organization_id =
@@ -223,12 +273,34 @@ impl Store {
                     tenant_id,
                 }
             }
+            "instance" => {
+                let tenant_raw: Option<String> = row.try_get("tenant_id")?;
+                let instance_raw: Option<String> = row.try_get("instance_id")?;
+                let tenant_id = parse_id::<TenantId>(tenant_raw.ok_or_else(|| {
+                    CoreError::Invalid("instance token missing tenant_id".into())
+                })?)?;
+                let instance_id = parse_id::<InstanceId>(instance_raw.ok_or_else(|| {
+                    CoreError::Invalid("instance token missing instance_id".into())
+                })?)?;
+                AuthScope::Instance {
+                    organization_id,
+                    tenant_id,
+                    instance_id,
+                }
+            }
             other => {
                 return Err(CoreError::Invalid(format!("unknown scope_kind {other}")));
             }
         };
         let context = AuthContext { token_id, scope };
-        self.cache_auth(token_hash, context);
+        self.cache_auth(token_hash.clone(), context);
+        // Opportunistic last_used_at write: only on cache miss so the hot path
+        // stays a hash lookup after the first successful resolve.
+        let _ = sqlx::query("UPDATE scoped_tokens SET last_used_at = ? WHERE id = ?")
+            .bind(Utc::now().to_rfc3339())
+            .bind(token_id.to_string())
+            .execute(&self.pool)
+            .await;
         Ok(context)
     }
 
@@ -313,7 +385,7 @@ impl Store {
             return Ok(found);
         }
         let mut builder = sqlx::QueryBuilder::new(
-            "SELECT id, organization_id, tenant_id, name, engine_name, status, created_at
+            "SELECT id, organization_id, tenant_id, name, engine_name, engine_kind, status, created_at
              FROM whatsapp_instances WHERE id IN (",
         );
         {
@@ -354,6 +426,11 @@ impl Store {
             AuthScope::Tenant {
                 organization_id,
                 tenant_id,
+            }
+            | AuthScope::Instance {
+                organization_id,
+                tenant_id,
+                ..
             } => {
                 sqlx::query(
                     "SELECT id, organization_id, name, created_at
@@ -413,6 +490,11 @@ impl Store {
                     AuthScope::Tenant {
                         organization_id,
                         tenant_id,
+                    }
+                    | AuthScope::Instance {
+                        organization_id,
+                        tenant_id,
+                        ..
                     },
                     requested,
                 ) => {
@@ -420,7 +502,7 @@ impl Store {
                         return Err(CoreError::Forbidden);
                     }
                     sqlx::query(
-                    "SELECT id, organization_id, tenant_id, name, engine_name, status, created_at
+                    "SELECT id, organization_id, tenant_id, name, engine_name, engine_kind, status, created_at
                      FROM whatsapp_instances
                      WHERE organization_id = ? AND tenant_id = ?
                      ORDER BY created_at",
@@ -431,7 +513,7 @@ impl Store {
                 .await?
                 }
                 (AuthScope::Overseer { organization_id }, Some(tenant_id)) => sqlx::query(
-                    "SELECT id, organization_id, tenant_id, name, engine_name, status, created_at
+                    "SELECT id, organization_id, tenant_id, name, engine_name, engine_kind, status, created_at
                      FROM whatsapp_instances
                      WHERE organization_id = ? AND tenant_id = ?
                      ORDER BY created_at",
@@ -441,7 +523,7 @@ impl Store {
                 .fetch_all(&self.pool)
                 .await?,
                 (AuthScope::Overseer { organization_id }, None) => sqlx::query(
-                    "SELECT id, organization_id, tenant_id, name, engine_name, status, created_at
+                    "SELECT id, organization_id, tenant_id, name, engine_name, engine_kind, status, created_at
                      FROM whatsapp_instances
                      WHERE organization_id = ?
                      ORDER BY created_at",
@@ -450,7 +532,12 @@ impl Store {
                 .fetch_all(&self.pool)
                 .await?,
             };
-        rows.iter().map(instance_from_row).collect()
+        let mut instances: Vec<WhatsAppInstance> =
+            rows.iter().map(instance_from_row).collect::<Result<_>>()?;
+        if let Some(instance_id) = scope.instance_id() {
+            instances.retain(|instance| instance.id == instance_id);
+        }
+        Ok(instances)
     }
 
     /// Resolve an instance by typed ID, then enforce the caller's scope.
@@ -460,7 +547,7 @@ impl Store {
         instance_id: InstanceId,
     ) -> Result<WhatsAppInstance> {
         let row = sqlx::query(
-            "SELECT id, organization_id, tenant_id, name, engine_name, status, created_at
+            "SELECT id, organization_id, tenant_id, name, engine_name, engine_kind, status, created_at
              FROM whatsapp_instances WHERE id = ?",
         )
         .bind(instance_id.to_string())
@@ -471,7 +558,7 @@ impl Store {
         if !scope.allows_organization(instance.organization_id) {
             return Err(CoreError::Forbidden);
         }
-        if !scope.allows_tenant(instance.organization_id, instance.tenant_id) {
+        if !scope.allows_instance(instance.organization_id, instance.tenant_id, instance.id) {
             return Err(CoreError::Forbidden);
         }
         Ok(instance)
@@ -484,18 +571,35 @@ impl Store {
         name: &str,
         engine_name: &str,
     ) -> Result<WhatsAppInstance> {
+        self.create_instance_with_kind(scope, tenant_id, name, engine_name, "mock")
+            .await
+    }
+
+    pub async fn create_instance_with_kind(
+        &self,
+        scope: AuthScope,
+        tenant_id: TenantId,
+        name: &str,
+        engine_name: &str,
+        engine_kind: &str,
+    ) -> Result<WhatsAppInstance> {
+        if !scope.can_administer() {
+            return Err(CoreError::Forbidden);
+        }
         let tenant = self.get_tenant(scope, tenant_id).await?;
         if name.trim().is_empty() || engine_name.trim().is_empty() {
             return Err(CoreError::Invalid(
                 "instance name and engine_name are required".into(),
             ));
         }
+        let engine_kind = normalize_engine_kind(engine_kind)?;
         match self
-            .insert_instance(
+            .insert_instance_with_kind(
                 tenant.organization_id,
                 tenant.id,
                 name.trim(),
                 engine_name.trim(),
+                engine_kind,
             )
             .await
         {
@@ -516,6 +620,48 @@ impl Store {
         tenant_id: Option<TenantId>,
         details: serde_json::Value,
     ) -> Result<AuditLog> {
+        self.append_audit_with_outcome(
+            actor,
+            action,
+            resource_type,
+            resource_id,
+            tenant_id,
+            details,
+            "allowed",
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn append_audit_with_outcome(
+        &self,
+        actor: &AuthContext,
+        action: &str,
+        resource_type: &str,
+        resource_id: Option<String>,
+        tenant_id: Option<TenantId>,
+        details: serde_json::Value,
+        outcome: &str,
+    ) -> Result<AuditLog> {
+        let outcome = match outcome {
+            "allowed" | "blocked" | "failed" => outcome,
+            other => {
+                return Err(CoreError::Invalid(format!(
+                    "audit outcome must be allowed, blocked, or failed, got {other}"
+                )));
+            }
+        };
+        let instance_id = details
+            .get("instance_id")
+            .and_then(|value| value.as_str())
+            .and_then(|raw| raw.parse().ok())
+            .or_else(|| {
+                if resource_type == "whatsapp_instance" {
+                    resource_id.as_deref().and_then(|raw| raw.parse().ok())
+                } else {
+                    actor.scope.instance_id()
+                }
+            });
         let entry = AuditLog {
             id: AuditLogId::new(),
             organization_id: actor.scope.organization_id(),
@@ -525,12 +671,15 @@ impl Store {
             resource_type: resource_type.to_string(),
             resource_id,
             details,
+            outcome: outcome.to_string(),
+            instance_id,
             created_at: Utc::now(),
         };
         sqlx::query(
             "INSERT INTO audit_logs
-             (id, organization_id, tenant_id, actor_token_id, action, resource_type, resource_id, details, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             (id, organization_id, tenant_id, actor_token_id, action, resource_type, resource_id,
+              details, outcome, instance_id, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(entry.id.to_string())
         .bind(entry.organization_id.to_string())
@@ -540,6 +689,8 @@ impl Store {
         .bind(&entry.resource_type)
         .bind(&entry.resource_id)
         .bind(serde_json::to_string(&entry.details).unwrap_or_else(|_| "{}".into()))
+        .bind(&entry.outcome)
+        .bind(entry.instance_id.map(|id| id.to_string()))
         .bind(entry.created_at.to_rfc3339())
         .execute(&self.pool)
         .await?;
@@ -547,12 +698,114 @@ impl Store {
     }
 
     pub async fn list_audit_logs(&self, scope: AuthScope) -> Result<Vec<AuditLog>> {
+        self.list_audit_logs_filtered(scope, &AuditLogFilter::default())
+            .await
+    }
+
+    pub async fn list_audit_logs_filtered(
+        &self,
+        scope: AuthScope,
+        filter: &AuditLogFilter,
+    ) -> Result<Vec<AuditLog>> {
+        if let Some(tenant_id) = filter.tenant_id {
+            self.get_tenant(scope, tenant_id).await?;
+        }
+        if let Some(instance_id) = filter.instance_id {
+            self.get_instance(scope, instance_id).await?;
+        }
+        let tenant_id = match (scope.tenant_id(), filter.tenant_id) {
+            (Some(scoped), Some(requested)) if scoped != requested => {
+                return Err(CoreError::Forbidden);
+            }
+            (Some(scoped), _) => Some(scoped),
+            (None, requested) => requested,
+        };
+        let instance_id = match (scope.instance_id(), filter.instance_id) {
+            (Some(scoped), Some(requested)) if scoped != requested => {
+                return Err(CoreError::Forbidden);
+            }
+            (Some(scoped), _) => Some(scoped),
+            (None, requested) => requested,
+        };
+        let mut builder = sqlx::QueryBuilder::new(
+            "SELECT id, organization_id, tenant_id, actor_token_id, action,
+                    resource_type, resource_id, details, outcome, instance_id, created_at
+             FROM audit_logs WHERE organization_id = ",
+        );
+        builder.push_bind(scope.organization_id().to_string());
+        if let Some(tenant_id) = tenant_id {
+            builder.push(" AND tenant_id = ");
+            builder.push_bind(tenant_id.to_string());
+        }
+        if let Some(outcome) = filter.outcome.as_deref() {
+            builder.push(" AND outcome = ");
+            builder.push_bind(outcome.to_string());
+        }
+        if let Some(action) = filter.action.as_deref() {
+            builder.push(" AND action LIKE ");
+            builder.push_bind(format!("%{action}%"));
+        }
+        if let Some(instance_id) = instance_id {
+            builder.push(" AND instance_id = ");
+            builder.push_bind(instance_id.to_string());
+        }
+        builder.push(" ORDER BY created_at DESC");
+        let rows = builder.build().fetch_all(&self.pool).await?;
+        rows.iter().map(audit_from_row).collect()
+    }
+
+    pub async fn issue_token_for_caller(
+        &self,
+        actor: AuthScope,
+        requested: AuthScope,
+    ) -> Result<IssuedToken> {
+        self.issue_token_for_caller_named(actor, requested, "token", None)
+            .await
+    }
+
+    pub async fn issue_token_for_caller_named(
+        &self,
+        actor: AuthScope,
+        requested: AuthScope,
+        name: &str,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<IssuedToken> {
+        if actor.is_instance_agent() {
+            return Err(CoreError::Forbidden);
+        }
+        if requested.organization_id() != actor.organization_id() {
+            return Err(CoreError::Forbidden);
+        }
+        match (actor, requested) {
+            (AuthScope::Overseer { .. }, _) => {}
+            (
+                AuthScope::Tenant {
+                    tenant_id: actor_tenant,
+                    ..
+                },
+                AuthScope::Tenant { tenant_id, .. } | AuthScope::Instance { tenant_id, .. },
+            ) if actor_tenant == tenant_id => {}
+            _ => return Err(CoreError::Forbidden),
+        }
+        if let Some(tenant_id) = requested.tenant_id() {
+            self.get_tenant(actor, tenant_id).await?;
+        }
+        if let AuthScope::Instance { instance_id, .. } = requested {
+            self.get_instance(actor, instance_id).await?;
+        }
+        self.issue_token_named(requested, name, expires_at).await
+    }
+
+    pub async fn list_tokens(&self, scope: AuthScope) -> Result<Vec<TokenMetadata>> {
+        if scope.is_instance_agent() {
+            return Err(CoreError::Forbidden);
+        }
         let rows = match scope {
             AuthScope::Overseer { organization_id } => {
                 sqlx::query(
-                    "SELECT id, organization_id, tenant_id, actor_token_id, action,
-                            resource_type, resource_id, details, created_at
-                     FROM audit_logs WHERE organization_id = ?
+                    "SELECT id, scope_kind, organization_id, tenant_id, instance_id, name,
+                            token_prefix, created_at, expires_at, last_used_at, revoked_at
+                     FROM scoped_tokens WHERE organization_id = ?
                      ORDER BY created_at",
                 )
                 .bind(organization_id.to_string())
@@ -564,9 +817,9 @@ impl Store {
                 tenant_id,
             } => {
                 sqlx::query(
-                    "SELECT id, organization_id, tenant_id, actor_token_id, action,
-                            resource_type, resource_id, details, created_at
-                     FROM audit_logs
+                    "SELECT id, scope_kind, organization_id, tenant_id, instance_id, name,
+                            token_prefix, created_at, expires_at, last_used_at, revoked_at
+                     FROM scoped_tokens
                      WHERE organization_id = ? AND tenant_id = ?
                      ORDER BY created_at",
                 )
@@ -575,25 +828,41 @@ impl Store {
                 .fetch_all(&self.pool)
                 .await?
             }
+            AuthScope::Instance { .. } => return Err(CoreError::Forbidden),
         };
-        rows.iter().map(audit_from_row).collect()
+        rows.iter().map(token_metadata_from_row).collect()
     }
 
-    pub async fn issue_token_for_caller(
+    pub async fn revoke_token_for_caller(
         &self,
-        actor: AuthScope,
-        requested: AuthScope,
-    ) -> Result<IssuedToken> {
-        if !actor.is_overseer() {
+        scope: AuthScope,
+        token_id: TokenId,
+    ) -> Result<TokenMetadata> {
+        if scope.is_instance_agent() {
             return Err(CoreError::Forbidden);
         }
-        if requested.organization_id() != actor.organization_id() {
+        let row = sqlx::query(
+            "SELECT id, scope_kind, organization_id, tenant_id, instance_id, name,
+                    token_prefix, created_at, expires_at, last_used_at, revoked_at, token_hash
+             FROM scoped_tokens WHERE id = ?",
+        )
+        .bind(token_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(CoreError::NotFound)?;
+        let metadata = token_metadata_from_row(&row)?;
+        if metadata.scope.organization_id() != scope.organization_id() {
             return Err(CoreError::Forbidden);
         }
-        if let AuthScope::Tenant { tenant_id, .. } = requested {
-            self.get_tenant(actor, tenant_id).await?;
+        if let Some(tenant_id) = scope.tenant_id() {
+            if metadata.scope.tenant_id() != Some(tenant_id) {
+                return Err(CoreError::Forbidden);
+            }
         }
-        self.issue_token(requested).await
+        self.revoke_token(token_id).await?;
+        let mut revoked = metadata;
+        revoked.revoked_at = Some(Utc::now());
+        Ok(revoked)
     }
 
     pub async fn auto_send_policy(
@@ -750,12 +1019,13 @@ impl Store {
             created_by_token_id: actor.token_id,
             created_at: now,
             updated_at: now,
+            edit_note: None,
         };
         sqlx::query(
             "INSERT INTO staged_sends
              (id, organization_id, tenant_id, instance_id, to_jid, body, status,
-              created_by_token_id, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+              created_by_token_id, created_at, updated_at, edit_note)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
         )
         .bind(staged.id.to_string())
         .bind(staged.organization_id.to_string())
@@ -779,7 +1049,7 @@ impl Store {
     ) -> Result<StagedSend> {
         let row = sqlx::query(
             "SELECT id, organization_id, tenant_id, instance_id, to_jid, body, status,
-                    created_by_token_id, created_at, updated_at
+                    created_by_token_id, created_at, updated_at, edit_note
              FROM staged_sends WHERE id = ?",
         )
         .bind(staged_id.to_string())
@@ -787,7 +1057,7 @@ impl Store {
         .await?
         .ok_or(CoreError::NotFound)?;
         let staged = staged_send_from_row(&row)?;
-        if !scope.allows_tenant(staged.organization_id, staged.tenant_id) {
+        if !scope.allows_instance(staged.organization_id, staged.tenant_id, staged.instance_id) {
             return Err(CoreError::Forbidden);
         }
         Ok(staged)
@@ -803,12 +1073,17 @@ impl Store {
                 AuthScope::Tenant {
                     organization_id,
                     tenant_id,
+                }
+                | AuthScope::Instance {
+                    organization_id,
+                    tenant_id,
+                    ..
                 },
                 Some(status),
             ) => {
                 sqlx::query(
                     "SELECT id, organization_id, tenant_id, instance_id, to_jid, body, status,
-                            created_by_token_id, created_at, updated_at
+                            created_by_token_id, created_at, updated_at, edit_note
                      FROM staged_sends
                      WHERE organization_id = ? AND tenant_id = ? AND status = ?
                      ORDER BY created_at",
@@ -823,12 +1098,17 @@ impl Store {
                 AuthScope::Tenant {
                     organization_id,
                     tenant_id,
+                }
+                | AuthScope::Instance {
+                    organization_id,
+                    tenant_id,
+                    ..
                 },
                 None,
             ) => {
                 sqlx::query(
                     "SELECT id, organization_id, tenant_id, instance_id, to_jid, body, status,
-                            created_by_token_id, created_at, updated_at
+                            created_by_token_id, created_at, updated_at, edit_note
                      FROM staged_sends
                      WHERE organization_id = ? AND tenant_id = ?
                      ORDER BY created_at",
@@ -841,7 +1121,7 @@ impl Store {
             (AuthScope::Overseer { organization_id }, Some(status)) => {
                 sqlx::query(
                     "SELECT id, organization_id, tenant_id, instance_id, to_jid, body, status,
-                            created_by_token_id, created_at, updated_at
+                            created_by_token_id, created_at, updated_at, edit_note
                      FROM staged_sends
                      WHERE organization_id = ? AND status = ?
                      ORDER BY created_at",
@@ -854,7 +1134,7 @@ impl Store {
             (AuthScope::Overseer { organization_id }, None) => {
                 sqlx::query(
                     "SELECT id, organization_id, tenant_id, instance_id, to_jid, body, status,
-                            created_by_token_id, created_at, updated_at
+                            created_by_token_id, created_at, updated_at, edit_note
                      FROM staged_sends
                      WHERE organization_id = ?
                      ORDER BY created_at",
@@ -864,7 +1144,48 @@ impl Store {
                 .await?
             }
         };
-        rows.iter().map(staged_send_from_row).collect()
+        let mut sends: Vec<StagedSend> = rows
+            .iter()
+            .map(staged_send_from_row)
+            .collect::<Result<_>>()?;
+        if let Some(instance_id) = scope.instance_id() {
+            sends.retain(|send| send.instance_id == instance_id);
+        }
+        Ok(sends)
+    }
+
+    pub async fn request_staged_send_edit(
+        &self,
+        scope: AuthScope,
+        staged_id: StagedSendId,
+        note: &str,
+    ) -> Result<StagedSend> {
+        if !scope.can_administer() {
+            return Err(CoreError::Forbidden);
+        }
+        let staged = self.get_staged_send(scope, staged_id).await?;
+        if staged.status != StagedSendStatus::Draft {
+            return Err(CoreError::Conflict(format!(
+                "staged send is {}, expected draft",
+                staged.status.as_str()
+            )));
+        }
+        let note = note.trim();
+        if note.is_empty() {
+            return Err(CoreError::Invalid("edit note is required".into()));
+        }
+        sqlx::query(
+            "UPDATE staged_sends SET status = ?, edit_note = ?, updated_at = ?
+             WHERE id = ? AND tenant_id = ? AND status = 'draft'",
+        )
+        .bind(StagedSendStatus::NeedsEdit.as_str())
+        .bind(note)
+        .bind(Utc::now().to_rfc3339())
+        .bind(staged.id.to_string())
+        .bind(staged.tenant_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        self.get_staged_send(scope, staged_id).await
     }
 
     pub async fn set_staged_send_status(
@@ -909,19 +1230,40 @@ impl Store {
         if org.is_none() {
             return Err(CoreError::NotFound);
         }
-        if let AuthScope::Tenant {
-            organization_id,
-            tenant_id,
-        } = scope
-        {
-            let tenant = sqlx::query("SELECT id FROM tenants WHERE id = ? AND organization_id = ?")
+        match scope {
+            AuthScope::Tenant {
+                organization_id,
+                tenant_id,
+            } => {
+                let tenant =
+                    sqlx::query("SELECT id FROM tenants WHERE id = ? AND organization_id = ?")
+                        .bind(tenant_id.to_string())
+                        .bind(organization_id.to_string())
+                        .fetch_optional(&self.pool)
+                        .await?;
+                if tenant.is_none() {
+                    return Err(CoreError::NotFound);
+                }
+            }
+            AuthScope::Instance {
+                organization_id,
+                tenant_id,
+                instance_id,
+            } => {
+                let instance = sqlx::query(
+                    "SELECT id FROM whatsapp_instances
+                     WHERE id = ? AND tenant_id = ? AND organization_id = ?",
+                )
+                .bind(instance_id.to_string())
                 .bind(tenant_id.to_string())
                 .bind(organization_id.to_string())
                 .fetch_optional(&self.pool)
                 .await?;
-            if tenant.is_none() {
-                return Err(CoreError::NotFound);
+                if instance.is_none() {
+                    return Err(CoreError::NotFound);
+                }
             }
+            AuthScope::Overseer { .. } => {}
         }
         Ok(())
     }
@@ -961,6 +1303,9 @@ fn instance_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<WhatsAppInstance> 
         tenant_id: parse_id(row.try_get::<String, _>("tenant_id")?)?,
         name: row.try_get("name")?,
         engine_name: row.try_get("engine_name")?,
+        engine_kind: row
+            .try_get::<String, _>("engine_kind")
+            .unwrap_or_else(|_| "mock".into()),
         status: row.try_get("status")?,
         created_at: parse_time(row.try_get::<String, _>("created_at")?)?,
     })
@@ -993,12 +1338,14 @@ fn staged_send_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<StagedSend> {
         created_by_token_id: parse_id(row.try_get::<String, _>("created_by_token_id")?)?,
         created_at: parse_time(row.try_get::<String, _>("created_at")?)?,
         updated_at: parse_time(row.try_get::<String, _>("updated_at")?)?,
+        edit_note: row.try_get("edit_note").ok().flatten(),
     })
 }
 
 fn audit_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<AuditLog> {
     let tenant_raw: Option<String> = row.try_get("tenant_id")?;
     let details_raw: String = row.try_get("details")?;
+    let instance_raw: Option<String> = row.try_get("instance_id").ok().flatten();
     Ok(AuditLog {
         id: parse_id(row.try_get::<String, _>("id")?)?,
         organization_id: parse_id(row.try_get::<String, _>("organization_id")?)?,
@@ -1008,8 +1355,69 @@ fn audit_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<AuditLog> {
         resource_type: row.try_get("resource_type")?,
         resource_id: row.try_get("resource_id")?,
         details: serde_json::from_str(&details_raw).unwrap_or_else(|_| json!({})),
+        outcome: row
+            .try_get::<String, _>("outcome")
+            .unwrap_or_else(|_| "allowed".into()),
+        instance_id: instance_raw.map(parse_id).transpose()?,
         created_at: parse_time(row.try_get::<String, _>("created_at")?)?,
     })
+}
+
+fn token_metadata_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<TokenMetadata> {
+    let organization_id = parse_id::<OrganizationId>(row.try_get::<String, _>("organization_id")?)?;
+    let scope_kind: String = row.try_get("scope_kind")?;
+    let tenant_raw: Option<String> = row.try_get("tenant_id")?;
+    let instance_raw: Option<String> = row.try_get("instance_id")?;
+    let scope = match scope_kind.as_str() {
+        "overseer" => AuthScope::Overseer { organization_id },
+        "tenant" => AuthScope::Tenant {
+            organization_id,
+            tenant_id: parse_id(
+                tenant_raw
+                    .ok_or_else(|| CoreError::Invalid("tenant token missing tenant_id".into()))?,
+            )?,
+        },
+        "instance" => {
+            AuthScope::Instance {
+                organization_id,
+                tenant_id: parse_id(tenant_raw.ok_or_else(|| {
+                    CoreError::Invalid("instance token missing tenant_id".into())
+                })?)?,
+                instance_id: parse_id(instance_raw.ok_or_else(|| {
+                    CoreError::Invalid("instance token missing instance_id".into())
+                })?)?,
+            }
+        }
+        other => return Err(CoreError::Invalid(format!("unknown scope_kind {other}"))),
+    };
+    let expires_raw: Option<String> = row.try_get("expires_at")?;
+    let last_used_raw: Option<String> = row.try_get("last_used_at")?;
+    let revoked_raw: Option<String> = row.try_get("revoked_at")?;
+    Ok(TokenMetadata {
+        id: parse_id(row.try_get::<String, _>("id")?)?,
+        name: row.try_get("name")?,
+        token_prefix: row.try_get("token_prefix")?,
+        scope,
+        created_at: parse_time(row.try_get::<String, _>("created_at")?)?,
+        expires_at: expires_raw.map(parse_time).transpose()?,
+        last_used_at: last_used_raw.map(parse_time).transpose()?,
+        revoked_at: revoked_raw.map(parse_time).transpose()?,
+    })
+}
+
+fn token_prefix(raw: &str) -> String {
+    raw.chars().take(12).collect()
+}
+
+fn normalize_engine_kind(raw: &str) -> Result<&'static str> {
+    match raw.trim() {
+        "" | "mock" => Ok("mock"),
+        "evolution" => Ok("evolution"),
+        "whatsapp-rust" | "native-whatsapp-rust" => Ok("whatsapp-rust"),
+        other => Err(CoreError::Invalid(format!(
+            "engine must be evolution, whatsapp-rust, or mock, got {other}"
+        ))),
+    }
 }
 
 pub(crate) fn is_unique_violation(err: &sqlx::Error) -> bool {

@@ -3,6 +3,7 @@
 mod approvals;
 mod auth;
 mod error;
+mod fleet;
 mod mcp;
 mod outreach_routes;
 mod routes;
@@ -92,6 +93,7 @@ fn pooled_http_client() -> reqwest::Client {
 pub fn app(state: AppState) -> Router {
     let authenticated = routes::api_router()
         .merge(outreach_routes::api_router())
+        .merge(fleet::api_router())
         .merge(approvals::api_router())
         .merge(webhooks::api_router())
         .merge(mcp::router())

@@ -27,6 +27,7 @@ pub struct WhatsAppInstance {
     pub tenant_id: TenantId,
     pub name: String,
     pub engine_name: String,
+    pub engine_kind: String,
     pub status: String,
     pub created_at: DateTime<Utc>,
 }
@@ -36,6 +37,7 @@ pub struct WhatsAppInstance {
 pub enum ScopeKind {
     Overseer,
     Tenant,
+    Instance,
 }
 
 /// Resolved caller scope. Every repository query takes this value.
@@ -49,6 +51,11 @@ pub enum AuthScope {
         organization_id: OrganizationId,
         tenant_id: TenantId,
     },
+    Instance {
+        organization_id: OrganizationId,
+        tenant_id: TenantId,
+        instance_id: InstanceId,
+    },
 }
 
 impl AuthScope {
@@ -57,6 +64,9 @@ impl AuthScope {
             Self::Overseer { organization_id }
             | Self::Tenant {
                 organization_id, ..
+            }
+            | Self::Instance {
+                organization_id, ..
             } => organization_id,
         }
     }
@@ -64,12 +74,28 @@ impl AuthScope {
     pub fn tenant_id(self) -> Option<TenantId> {
         match self {
             Self::Overseer { .. } => None,
-            Self::Tenant { tenant_id, .. } => Some(tenant_id),
+            Self::Tenant { tenant_id, .. } | Self::Instance { tenant_id, .. } => Some(tenant_id),
+        }
+    }
+
+    pub fn instance_id(self) -> Option<InstanceId> {
+        match self {
+            Self::Instance { instance_id, .. } => Some(instance_id),
+            _ => None,
         }
     }
 
     pub fn is_overseer(self) -> bool {
         matches!(self, Self::Overseer { .. })
+    }
+
+    pub fn is_instance_agent(self) -> bool {
+        matches!(self, Self::Instance { .. })
+    }
+
+    /// Overseer and TenantAdmin may mutate fleet, tokens, and approvals.
+    pub fn can_administer(self) -> bool {
+        !self.is_instance_agent()
     }
 
     pub fn allows_organization(self, organization_id: OrganizationId) -> bool {
@@ -84,7 +110,27 @@ impl AuthScope {
             Self::Tenant {
                 organization_id: org,
                 tenant_id: tid,
+            }
+            | Self::Instance {
+                organization_id: org,
+                tenant_id: tid,
+                ..
             } => org == organization_id && tid == tenant_id,
+        }
+    }
+
+    pub fn allows_instance(
+        self,
+        organization_id: OrganizationId,
+        tenant_id: TenantId,
+        instance_id: InstanceId,
+    ) -> bool {
+        if !self.allows_tenant(organization_id, tenant_id) {
+            return false;
+        }
+        match self.instance_id() {
+            Some(scoped) => scoped == instance_id,
+            None => true,
         }
     }
 }
@@ -92,9 +138,27 @@ impl AuthScope {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScopedToken {
     pub id: TokenId,
+    #[serde(skip_serializing)]
     pub token_hash: String,
     pub scope: AuthScope,
+    pub name: String,
+    pub token_prefix: String,
     pub created_at: DateTime<Utc>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub last_used_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+/// Token metadata safe to list. Never includes the raw secret or full hash.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenMetadata {
+    pub id: TokenId,
+    pub name: String,
+    pub token_prefix: String,
+    pub scope: AuthScope,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub last_used_at: Option<DateTime<Utc>>,
     pub revoked_at: Option<DateTime<Utc>>,
 }
 
@@ -115,7 +179,17 @@ pub struct AuditLog {
     pub resource_type: String,
     pub resource_id: Option<String>,
     pub details: serde_json::Value,
+    pub outcome: String,
+    pub instance_id: Option<InstanceId>,
     pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AuditLogFilter {
+    pub tenant_id: Option<TenantId>,
+    pub outcome: Option<String>,
+    pub action: Option<String>,
+    pub instance_id: Option<InstanceId>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -139,6 +213,7 @@ pub struct ContactNote {
 #[serde(rename_all = "snake_case")]
 pub enum StagedSendStatus {
     Draft,
+    NeedsEdit,
     Approved,
     Rejected,
     Sent,
@@ -148,6 +223,7 @@ impl StagedSendStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Draft => "draft",
+            Self::NeedsEdit => "needs_edit",
             Self::Approved => "approved",
             Self::Rejected => "rejected",
             Self::Sent => "sent",
@@ -157,6 +233,7 @@ impl StagedSendStatus {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
             "draft" => Some(Self::Draft),
+            "needs_edit" => Some(Self::NeedsEdit),
             "approved" => Some(Self::Approved),
             "rejected" => Some(Self::Rejected),
             "sent" => Some(Self::Sent),
@@ -177,4 +254,5 @@ pub struct StagedSend {
     pub created_by_token_id: TokenId,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    pub edit_note: Option<String>,
 }

@@ -71,6 +71,27 @@ pub struct WebhookDelivery {
 pub struct WebhookInstanceAuth {
     pub instance: WhatsAppInstance,
     pub secret: Option<String>,
+    pub previous_secret: Option<String>,
+    pub previous_secret_expires_at: Option<DateTime<Utc>>,
+}
+
+impl WebhookInstanceAuth {
+    pub fn accepts_secret(&self, presented: &str, now: DateTime<Utc>) -> bool {
+        if self
+            .secret
+            .as_deref()
+            .is_some_and(|secret| secret == presented)
+        {
+            return true;
+        }
+        match (
+            self.previous_secret.as_deref(),
+            self.previous_secret_expires_at,
+        ) {
+            (Some(previous), Some(expires_at)) if now < expires_at => previous == presented,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -83,7 +104,7 @@ impl Store {
     /// Unscoped instance listing used only to hydrate the local mock engine.
     pub async fn list_instances_unscoped(&self) -> Result<Vec<WhatsAppInstance>> {
         let rows = sqlx::query(
-            "SELECT id, organization_id, tenant_id, name, engine_name, status, created_at
+            "SELECT id, organization_id, tenant_id, name, engine_name, engine_kind, status, created_at
              FROM whatsapp_instances ORDER BY created_at",
         )
         .fetch_all(self.pool())
@@ -96,6 +117,9 @@ impl Store {
                     tenant_id: parse_id(row.try_get::<String, _>("tenant_id")?)?,
                     name: row.try_get("name")?,
                     engine_name: row.try_get("engine_name")?,
+                    engine_kind: row
+                        .try_get::<String, _>("engine_kind")
+                        .unwrap_or_else(|_| "mock".into()),
                     status: row.try_get("status")?,
                     created_at: parse_time(row.try_get::<String, _>("created_at")?)?,
                 })
@@ -112,8 +136,8 @@ impl Store {
             return Ok(cached);
         }
         let row = sqlx::query(
-            "SELECT i.id, i.organization_id, i.tenant_id, i.name, i.engine_name, i.status,
-                    i.created_at, s.secret
+            "SELECT i.id, i.organization_id, i.tenant_id, i.name, i.engine_name, i.engine_kind, i.status,
+                    i.created_at, s.secret, s.previous_secret, s.previous_secret_expires_at
              FROM whatsapp_instances i
              LEFT JOIN instance_webhook_secrets s ON s.instance_id = i.id
              WHERE i.id = ?",
@@ -128,11 +152,21 @@ impl Store {
             tenant_id: parse_id(row.try_get::<String, _>("tenant_id")?)?,
             name: row.try_get("name")?,
             engine_name: row.try_get("engine_name")?,
+            engine_kind: row
+                .try_get::<String, _>("engine_kind")
+                .unwrap_or_else(|_| "mock".into()),
             status: row.try_get("status")?,
             created_at: parse_time(row.try_get::<String, _>("created_at")?)?,
         };
         let secret: Option<String> = row.try_get("secret")?;
-        let auth = WebhookInstanceAuth { instance, secret };
+        let previous_secret: Option<String> = row.try_get("previous_secret")?;
+        let previous_expires_raw: Option<String> = row.try_get("previous_secret_expires_at")?;
+        let auth = WebhookInstanceAuth {
+            instance,
+            secret,
+            previous_secret,
+            previous_secret_expires_at: previous_expires_raw.map(parse_time).transpose()?,
+        };
         self.cache_webhook_auth(instance_id, auth.clone());
         Ok(auth)
     }
@@ -142,18 +176,55 @@ impl Store {
         scope: AuthScope,
         instance_id: InstanceId,
     ) -> Result<(WhatsAppInstance, String)> {
+        self.rotate_webhook_secret_with_grace(scope, instance_id, None)
+            .await
+    }
+
+    pub async fn rotate_webhook_secret_with_grace(
+        &self,
+        scope: AuthScope,
+        instance_id: InstanceId,
+        grace_hours: Option<i64>,
+    ) -> Result<(WhatsAppInstance, String)> {
+        if !scope.can_administer() {
+            return Err(CoreError::Forbidden);
+        }
         let instance = self.get_instance(scope, instance_id).await?;
         let secret = format!("whsec_{}", generate_token().trim_start_matches("evr_"));
-        let now = Utc::now().to_rfc3339();
+        let now = Utc::now();
+        let existing: Option<String> =
+            sqlx::query_scalar("SELECT secret FROM instance_webhook_secrets WHERE instance_id = ?")
+                .bind(instance.id.to_string())
+                .fetch_optional(self.pool())
+                .await?;
+        let grace = if existing.is_some() {
+            grace_hours.unwrap_or(24)
+        } else {
+            grace_hours.unwrap_or(0)
+        };
+        if grace < 0 {
+            return Err(CoreError::Invalid("grace_hours must be >= 0".into()));
+        }
+        let previous_expires = if existing.is_some() && grace > 0 {
+            Some((now + chrono::Duration::hours(grace)).to_rfc3339())
+        } else {
+            None
+        };
         sqlx::query(
-            "INSERT INTO instance_webhook_secrets (instance_id, secret, created_at, rotated_at)
-             VALUES (?, ?, ?, ?)
-             ON CONFLICT(instance_id) DO UPDATE SET secret = excluded.secret, rotated_at = excluded.rotated_at",
+            "INSERT INTO instance_webhook_secrets
+             (instance_id, secret, created_at, rotated_at, previous_secret, previous_secret_expires_at)
+             VALUES (?, ?, ?, ?, NULL, NULL)
+             ON CONFLICT(instance_id) DO UPDATE SET
+               previous_secret = instance_webhook_secrets.secret,
+               previous_secret_expires_at = ?,
+               secret = excluded.secret,
+               rotated_at = excluded.rotated_at",
         )
         .bind(instance.id.to_string())
         .bind(&secret)
-        .bind(&now)
-        .bind(&now)
+        .bind(now.to_rfc3339())
+        .bind(now.to_rfc3339())
+        .bind(previous_expires)
         .execute(self.pool())
         .await?;
         self.invalidate_webhook_auth(instance.id);
@@ -167,9 +238,14 @@ impl Store {
         }
         let now = Utc::now().to_rfc3339();
         sqlx::query(
-            "INSERT INTO instance_webhook_secrets (instance_id, secret, created_at, rotated_at)
-             VALUES (?, ?, ?, NULL)
-             ON CONFLICT(instance_id) DO UPDATE SET secret = excluded.secret, rotated_at = excluded.created_at",
+            "INSERT INTO instance_webhook_secrets
+             (instance_id, secret, created_at, rotated_at, previous_secret, previous_secret_expires_at)
+             VALUES (?, ?, ?, NULL, NULL, NULL)
+             ON CONFLICT(instance_id) DO UPDATE SET
+               secret = excluded.secret,
+               rotated_at = excluded.created_at,
+               previous_secret = NULL,
+               previous_secret_expires_at = NULL",
         )
         .bind(instance_id.to_string())
         .bind(secret)
@@ -264,6 +340,11 @@ impl Store {
                 AuthScope::Tenant {
                     organization_id,
                     tenant_id,
+                }
+                | AuthScope::Instance {
+                    organization_id,
+                    tenant_id,
+                    ..
                 },
                 requested_tenant,
                 instance_id,
@@ -343,7 +424,12 @@ impl Store {
                 }
             }
         };
-        rows.iter().map(inbound_from_row).collect()
+        let mut messages: Vec<InboundMessage> =
+            rows.iter().map(inbound_from_row).collect::<Result<_>>()?;
+        if let Some(scoped_instance) = scope.instance_id() {
+            messages.retain(|message| message.instance_id == scoped_instance);
+        }
+        Ok(messages)
     }
 
     pub async fn create_webhook_subscription(
@@ -352,6 +438,9 @@ impl Store {
         tenant_id: TenantId,
         url: &str,
     ) -> Result<WebhookSubscription> {
+        if !scope.can_administer() {
+            return Err(CoreError::Forbidden);
+        }
         let tenant = self.get_tenant(scope, tenant_id).await?;
         let url = url.trim();
         if !(url.starts_with("https://") || url.starts_with("http://")) {
@@ -399,6 +488,11 @@ impl Store {
                 AuthScope::Tenant {
                     organization_id,
                     tenant_id,
+                }
+                | AuthScope::Instance {
+                    organization_id,
+                    tenant_id,
+                    ..
                 },
                 requested,
             ) => {
@@ -541,6 +635,11 @@ impl Store {
                 AuthScope::Tenant {
                     organization_id,
                     tenant_id,
+                }
+                | AuthScope::Instance {
+                    organization_id,
+                    tenant_id,
+                    ..
                 },
                 requested,
             ) => {
