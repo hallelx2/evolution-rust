@@ -49,6 +49,8 @@ typed_id!(TenantId);
 typed_id!(InstanceId);
 typed_id!(TokenId);
 typed_id!(AuditLogId);
+typed_id!(ContactNoteId);
+typed_id!(StagedSendId);
 
 #[cfg(test)]
 mod tests {

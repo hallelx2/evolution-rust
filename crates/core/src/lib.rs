@@ -13,9 +13,11 @@ pub use engine::{
     SentMessage, WhatsAppEngine,
 };
 pub use error::{CoreError, Result};
-pub use ids::{AuditLogId, InstanceId, OrganizationId, TenantId, TokenId};
+pub use ids::{
+    AuditLogId, ContactNoteId, InstanceId, OrganizationId, StagedSendId, TenantId, TokenId,
+};
 pub use models::{
-    AuditLog, AuthContext, AuthScope, IssuedToken, Organization, ScopeKind, ScopedToken, Tenant,
-    WhatsAppInstance,
+    AuditLog, AuthContext, AuthScope, ContactNote, IssuedToken, Organization, ScopeKind,
+    ScopedToken, StagedSend, StagedSendStatus, Tenant, WhatsAppInstance,
 };
 pub use store::Store;

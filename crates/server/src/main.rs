@@ -16,6 +16,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let engine = engine_from_env().await.map_err(|err| err.to_string())?;
     let mut state = AppState::new(store, engine);
     state.bootstrap_secret = std::env::var("BOOTSTRAP_SECRET").ok();
+    state.mcp_service_secret = std::env::var("MCP_SERVICE_SECRET").ok();
 
     let listener = TcpListener::bind(&bind_addr).await?;
     tracing::info!("listening on {bind_addr}");

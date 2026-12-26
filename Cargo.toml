@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/core", "crates/server"]
+exclude = ["crates/mcp-worker"]
 
 [workspace.package]
 version = "0.1.0"

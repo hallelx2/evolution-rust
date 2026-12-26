@@ -2,6 +2,7 @@
 
 mod auth;
 mod error;
+mod mcp;
 mod routes;
 
 use std::sync::Arc;
@@ -18,6 +19,7 @@ pub struct AppState {
     pub engine: Arc<dyn WhatsAppEngine>,
     pub mock_engine: Option<MockEngine>,
     pub bootstrap_secret: Option<String>,
+    pub mcp_service_secret: Option<String>,
 }
 
 impl AppState {
@@ -27,6 +29,7 @@ impl AppState {
             engine,
             mock_engine: None,
             bootstrap_secret: None,
+            mcp_service_secret: None,
         }
     }
 
@@ -36,6 +39,7 @@ impl AppState {
             engine: Arc::new(mock.clone()),
             mock_engine: Some(mock),
             bootstrap_secret: None,
+            mcp_service_secret: None,
         }
     }
 
@@ -47,10 +51,13 @@ impl AppState {
 }
 
 pub fn app(state: AppState) -> Router {
-    let authenticated = routes::api_router().layer(middleware::from_fn_with_state(
-        state.clone(),
-        auth::require_auth,
-    ));
+    let authenticated =
+        routes::api_router()
+            .merge(mcp::router())
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                auth::require_auth,
+            ));
     routes::public_router()
         .merge(authenticated)
         .with_state(state)

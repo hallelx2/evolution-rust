@@ -1,5 +1,8 @@
 /target
+**/target
 **/*.rs.bk
+crates/mcp-worker/build
+crates/mcp-worker/.wrangler
 *.db
 *.db-shm
 *.db-wal

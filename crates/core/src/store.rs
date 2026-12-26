@@ -6,10 +6,12 @@ use std::str::FromStr;
 
 use crate::auth::{generate_token, hash_token};
 use crate::error::{CoreError, Result};
-use crate::ids::{AuditLogId, InstanceId, OrganizationId, TenantId, TokenId};
+use crate::ids::{
+    AuditLogId, ContactNoteId, InstanceId, OrganizationId, StagedSendId, TenantId, TokenId,
+};
 use crate::models::{
-    AuditLog, AuthContext, AuthScope, IssuedToken, Organization, ScopeKind, ScopedToken, Tenant,
-    WhatsAppInstance,
+    AuditLog, AuthContext, AuthScope, ContactNote, IssuedToken, Organization, ScopeKind,
+    ScopedToken, StagedSend, StagedSendStatus, Tenant, WhatsAppInstance,
 };
 
 #[derive(Clone)]
@@ -470,6 +472,203 @@ impl Store {
         self.issue_token(requested).await
     }
 
+    pub async fn auto_send_policy(
+        &self,
+        scope: AuthScope,
+        instance_id: InstanceId,
+    ) -> Result<bool> {
+        let instance = self.get_instance(scope, instance_id).await?;
+        let row = sqlx::query(
+            "SELECT auto_send_policy FROM instance_auto_send_policies WHERE instance_id = ?",
+        )
+        .bind(instance.id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => {
+                let flag: i64 = row.try_get("auto_send_policy")?;
+                Ok(flag != 0)
+            }
+            None => Ok(false),
+        }
+    }
+
+    pub async fn set_auto_send_policy(
+        &self,
+        scope: AuthScope,
+        instance_id: InstanceId,
+        enabled: bool,
+    ) -> Result<bool> {
+        let instance = self.get_instance(scope, instance_id).await?;
+        sqlx::query(
+            "INSERT INTO instance_auto_send_policies
+             (instance_id, organization_id, tenant_id, auto_send_policy, updated_at)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(instance_id) DO UPDATE SET
+               auto_send_policy = excluded.auto_send_policy,
+               updated_at = excluded.updated_at",
+        )
+        .bind(instance.id.to_string())
+        .bind(instance.organization_id.to_string())
+        .bind(instance.tenant_id.to_string())
+        .bind(if enabled { 1 } else { 0 })
+        .bind(Utc::now().to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(enabled)
+    }
+
+    pub async fn upsert_contact_notes(
+        &self,
+        scope: AuthScope,
+        instance_id: InstanceId,
+        contact_jid: &str,
+        notes: &str,
+    ) -> Result<ContactNote> {
+        let instance = self.get_instance(scope, instance_id).await?;
+        let contact_jid = contact_jid.trim();
+        if contact_jid.is_empty() {
+            return Err(CoreError::Invalid("contact_jid is required".into()));
+        }
+        let existing = sqlx::query(
+            "SELECT id, organization_id, tenant_id, instance_id, contact_jid, notes, updated_at
+             FROM contact_notes
+             WHERE tenant_id = ? AND instance_id = ? AND contact_jid = ?",
+        )
+        .bind(instance.tenant_id.to_string())
+        .bind(instance.id.to_string())
+        .bind(contact_jid)
+        .fetch_optional(&self.pool)
+        .await?;
+        let now = Utc::now();
+        if let Some(row) = existing {
+            let id = parse_id::<ContactNoteId>(row.try_get::<String, _>("id")?)?;
+            sqlx::query("UPDATE contact_notes SET notes = ?, updated_at = ? WHERE id = ?")
+                .bind(notes)
+                .bind(now.to_rfc3339())
+                .bind(id.to_string())
+                .execute(&self.pool)
+                .await?;
+            return Ok(ContactNote {
+                id,
+                organization_id: instance.organization_id,
+                tenant_id: instance.tenant_id,
+                instance_id: instance.id,
+                contact_jid: contact_jid.to_string(),
+                notes: notes.to_string(),
+                updated_at: now,
+            });
+        }
+        let note = ContactNote {
+            id: ContactNoteId::new(),
+            organization_id: instance.organization_id,
+            tenant_id: instance.tenant_id,
+            instance_id: instance.id,
+            contact_jid: contact_jid.to_string(),
+            notes: notes.to_string(),
+            updated_at: now,
+        };
+        sqlx::query(
+            "INSERT INTO contact_notes
+             (id, organization_id, tenant_id, instance_id, contact_jid, notes, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(note.id.to_string())
+        .bind(note.organization_id.to_string())
+        .bind(note.tenant_id.to_string())
+        .bind(note.instance_id.to_string())
+        .bind(&note.contact_jid)
+        .bind(&note.notes)
+        .bind(note.updated_at.to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(note)
+    }
+
+    pub async fn get_contact_notes(
+        &self,
+        scope: AuthScope,
+        instance_id: InstanceId,
+        contact_jid: &str,
+    ) -> Result<Option<ContactNote>> {
+        let instance = self.get_instance(scope, instance_id).await?;
+        let row = sqlx::query(
+            "SELECT id, organization_id, tenant_id, instance_id, contact_jid, notes, updated_at
+             FROM contact_notes
+             WHERE tenant_id = ? AND instance_id = ? AND contact_jid = ?",
+        )
+        .bind(instance.tenant_id.to_string())
+        .bind(instance.id.to_string())
+        .bind(contact_jid)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(contact_note_from_row).transpose()
+    }
+
+    pub async fn insert_staged_send(
+        &self,
+        actor: &AuthContext,
+        instance_id: InstanceId,
+        to_jid: &str,
+        body: &str,
+        status: StagedSendStatus,
+    ) -> Result<StagedSend> {
+        let instance = self.get_instance(actor.scope, instance_id).await?;
+        let now = Utc::now();
+        let staged = StagedSend {
+            id: StagedSendId::new(),
+            organization_id: instance.organization_id,
+            tenant_id: instance.tenant_id,
+            instance_id: instance.id,
+            to_jid: to_jid.to_string(),
+            body: body.to_string(),
+            status,
+            created_by_token_id: actor.token_id,
+            created_at: now,
+            updated_at: now,
+        };
+        sqlx::query(
+            "INSERT INTO staged_sends
+             (id, organization_id, tenant_id, instance_id, to_jid, body, status,
+              created_by_token_id, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(staged.id.to_string())
+        .bind(staged.organization_id.to_string())
+        .bind(staged.tenant_id.to_string())
+        .bind(staged.instance_id.to_string())
+        .bind(&staged.to_jid)
+        .bind(&staged.body)
+        .bind(staged.status.as_str())
+        .bind(staged.created_by_token_id.to_string())
+        .bind(staged.created_at.to_rfc3339())
+        .bind(staged.updated_at.to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(staged)
+    }
+
+    pub async fn get_staged_send(
+        &self,
+        scope: AuthScope,
+        staged_id: StagedSendId,
+    ) -> Result<StagedSend> {
+        let row = sqlx::query(
+            "SELECT id, organization_id, tenant_id, instance_id, to_jid, body, status,
+                    created_by_token_id, created_at, updated_at
+             FROM staged_sends WHERE id = ?",
+        )
+        .bind(staged_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(CoreError::NotFound)?;
+        let staged = staged_send_from_row(&row)?;
+        if !scope.allows_tenant(staged.organization_id, staged.tenant_id) {
+            return Err(CoreError::Forbidden);
+        }
+        Ok(staged)
+    }
+
     async fn assert_scope_exists(&self, scope: AuthScope) -> Result<()> {
         let org = sqlx::query("SELECT id FROM organizations WHERE id = ?")
             .bind(scope.organization_id().to_string())
@@ -532,6 +731,36 @@ fn instance_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<WhatsAppInstance> 
         engine_name: row.try_get("engine_name")?,
         status: row.try_get("status")?,
         created_at: parse_time(row.try_get::<String, _>("created_at")?)?,
+    })
+}
+
+fn contact_note_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<ContactNote> {
+    Ok(ContactNote {
+        id: parse_id(row.try_get::<String, _>("id")?)?,
+        organization_id: parse_id(row.try_get::<String, _>("organization_id")?)?,
+        tenant_id: parse_id(row.try_get::<String, _>("tenant_id")?)?,
+        instance_id: parse_id(row.try_get::<String, _>("instance_id")?)?,
+        contact_jid: row.try_get("contact_jid")?,
+        notes: row.try_get("notes")?,
+        updated_at: parse_time(row.try_get::<String, _>("updated_at")?)?,
+    })
+}
+
+fn staged_send_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<StagedSend> {
+    let status_raw: String = row.try_get("status")?;
+    let status = StagedSendStatus::parse(&status_raw)
+        .ok_or_else(|| CoreError::Invalid("invalid staged send status in database".into()))?;
+    Ok(StagedSend {
+        id: parse_id(row.try_get::<String, _>("id")?)?,
+        organization_id: parse_id(row.try_get::<String, _>("organization_id")?)?,
+        tenant_id: parse_id(row.try_get::<String, _>("tenant_id")?)?,
+        instance_id: parse_id(row.try_get::<String, _>("instance_id")?)?,
+        to_jid: row.try_get("to_jid")?,
+        body: row.try_get("body")?,
+        status,
+        created_by_token_id: parse_id(row.try_get::<String, _>("created_by_token_id")?)?,
+        created_at: parse_time(row.try_get::<String, _>("created_at")?)?,
+        updated_at: parse_time(row.try_get::<String, _>("updated_at")?)?,
     })
 }
 

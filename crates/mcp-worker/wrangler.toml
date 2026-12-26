@@ -1,0 +1,24 @@
+name = "evolution-mcp-worker"
+main = "build/worker/shim.mjs"
+compatibility_date = "2026-12-26"
+
+[build]
+command = "cargo install -q \"worker-build@^0.10\" && worker-build --release"
+
+[build.upload]
+dir = "build/worker"
+format = "modules"
+main = "./shim.mjs"
+
+[[build.upload.rules]]
+globs = ["**/*.wasm"]
+type = "CompiledWasm"
+
+[vars]
+UPSTREAM_URL = "https://evolution.example.invalid"
+
+[observability]
+enabled = true
+
+[observability.traces]
+enabled = true
