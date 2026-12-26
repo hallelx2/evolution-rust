@@ -1,0 +1,421 @@
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use evolution_core::{
+    AuthContext, AuthScope, Chat, InstanceId, InstanceStatus, Message, Organization,
+    SendTextRequest, SentMessage, Tenant, TenantId, WhatsAppInstance,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{ApiError, ApiResult};
+use crate::AppState;
+
+pub fn api_router() -> Router<AppState> {
+    Router::new()
+        .route("/api/me", get(me))
+        .route("/api/organization", get(get_organization))
+        .route("/api/tenants", get(list_tenants).post(create_tenant))
+        .route("/api/tenants/{tenant_id}", get(get_tenant))
+        .route(
+            "/api/tenants/{tenant_id}/instances",
+            get(list_tenant_instances).post(create_instance),
+        )
+        .route("/api/instances", get(list_instances))
+        .route("/api/instances/{instance_id}", get(get_instance))
+        .route("/api/instances/{instance_id}/status", get(instance_status))
+        .route("/api/instances/{instance_id}/chats", get(list_chats))
+        .route(
+            "/api/instances/{instance_id}/messages",
+            get(get_messages).post(send_text),
+        )
+        .route("/api/audit-logs", get(list_audit_logs))
+        .route("/api/tokens", post(issue_token))
+}
+
+pub fn public_router() -> Router<AppState> {
+    Router::new()
+        .route("/health", get(health))
+        .route("/api/bootstrap", post(bootstrap))
+}
+
+async fn health() -> Json<HealthResponse> {
+    Json(HealthResponse {
+        status: "ok",
+        service: "evolution-server",
+    })
+}
+
+#[derive(Serialize)]
+struct HealthResponse {
+    status: &'static str,
+    service: &'static str,
+}
+
+#[derive(Serialize)]
+struct MeResponse {
+    token_id: String,
+    scope: AuthScope,
+}
+
+async fn me(auth: AuthContext) -> Json<MeResponse> {
+    Json(MeResponse {
+        token_id: auth.token_id.to_string(),
+        scope: auth.scope,
+    })
+}
+
+async fn get_organization(
+    State(state): State<AppState>,
+    auth: AuthContext,
+) -> ApiResult<Json<Organization>> {
+    Ok(Json(state.store.get_organization(auth.scope).await?))
+}
+
+async fn list_tenants(
+    State(state): State<AppState>,
+    auth: AuthContext,
+) -> ApiResult<Json<Vec<Tenant>>> {
+    Ok(Json(state.store.list_tenants(auth.scope).await?))
+}
+
+#[derive(Deserialize)]
+struct CreateTenantRequest {
+    name: String,
+}
+
+async fn create_tenant(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Json(body): Json<CreateTenantRequest>,
+) -> ApiResult<(StatusCode, Json<Tenant>)> {
+    let tenant = state.store.create_tenant(auth.scope, &body.name).await?;
+    state
+        .store
+        .append_audit(
+            &auth,
+            "tenant.create",
+            "tenant",
+            Some(tenant.id.to_string()),
+            Some(tenant.id),
+            serde_json::json!({ "name": tenant.name }),
+        )
+        .await?;
+    Ok((StatusCode::CREATED, Json(tenant)))
+}
+
+async fn get_tenant(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(tenant_id): Path<String>,
+) -> ApiResult<Json<Tenant>> {
+    let tenant_id = parse_tenant_id(&tenant_id)?;
+    Ok(Json(state.store.get_tenant(auth.scope, tenant_id).await?))
+}
+
+async fn list_instances(
+    State(state): State<AppState>,
+    auth: AuthContext,
+) -> ApiResult<Json<Vec<WhatsAppInstance>>> {
+    Ok(Json(state.store.list_instances(auth.scope, None).await?))
+}
+
+async fn list_tenant_instances(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(tenant_id): Path<String>,
+) -> ApiResult<Json<Vec<WhatsAppInstance>>> {
+    let tenant_id = parse_tenant_id(&tenant_id)?;
+    Ok(Json(
+        state
+            .store
+            .list_instances(auth.scope, Some(tenant_id))
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct CreateInstanceRequest {
+    name: String,
+    engine_name: String,
+}
+
+async fn create_instance(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(tenant_id): Path<String>,
+    Json(body): Json<CreateInstanceRequest>,
+) -> ApiResult<(StatusCode, Json<WhatsAppInstance>)> {
+    let tenant_id = parse_tenant_id(&tenant_id)?;
+    let instance = state
+        .store
+        .create_instance(auth.scope, tenant_id, &body.name, &body.engine_name)
+        .await?;
+    state.engine_ready(&instance.engine_name).await;
+    state
+        .store
+        .append_audit(
+            &auth,
+            "instance.create",
+            "whatsapp_instance",
+            Some(instance.id.to_string()),
+            Some(instance.tenant_id),
+            serde_json::json!({
+                "name": instance.name,
+                "engine_name": instance.engine_name
+            }),
+        )
+        .await?;
+    Ok((StatusCode::CREATED, Json(instance)))
+}
+
+async fn get_instance(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(instance_id): Path<String>,
+) -> ApiResult<Json<WhatsAppInstance>> {
+    let instance_id = parse_instance_id(&instance_id)?;
+    Ok(Json(
+        state.store.get_instance(auth.scope, instance_id).await?,
+    ))
+}
+
+async fn instance_status(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(instance_id): Path<String>,
+) -> ApiResult<Json<InstanceStatus>> {
+    let instance = resolve_instance(&state, &auth, &instance_id).await?;
+    let status = state
+        .engine
+        .instance_status(&instance.engine_name)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(Json(status))
+}
+
+async fn list_chats(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(instance_id): Path<String>,
+) -> ApiResult<Json<Vec<Chat>>> {
+    let instance = resolve_instance(&state, &auth, &instance_id).await?;
+    let chats = state
+        .engine
+        .list_chats(&instance.engine_name)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(Json(chats))
+}
+
+#[derive(Deserialize)]
+struct MessagesQuery {
+    chat_id: String,
+}
+
+async fn get_messages(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(instance_id): Path<String>,
+    Query(query): Query<MessagesQuery>,
+) -> ApiResult<Json<Vec<Message>>> {
+    if query.chat_id.trim().is_empty() {
+        return Err(ApiError::bad_request("chat_id is required"));
+    }
+    let instance = resolve_instance(&state, &auth, &instance_id).await?;
+    let messages = state
+        .engine
+        .get_messages(&instance.engine_name, &query.chat_id)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(Json(messages))
+}
+
+#[derive(Deserialize)]
+struct SendTextBody {
+    to: String,
+    text: String,
+}
+
+async fn send_text(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(instance_id): Path<String>,
+    Json(body): Json<SendTextBody>,
+) -> ApiResult<(StatusCode, Json<SentMessage>)> {
+    if body.to.trim().is_empty() || body.text.trim().is_empty() {
+        return Err(ApiError::bad_request("to and text are required"));
+    }
+    let instance = resolve_instance(&state, &auth, &instance_id).await?;
+    let sent = state
+        .engine
+        .send_text(
+            &instance.engine_name,
+            SendTextRequest {
+                to: body.to,
+                text: body.text,
+            },
+        )
+        .await
+        .map_err(ApiError::from)?;
+    state
+        .store
+        .append_audit(
+            &auth,
+            "message.send_text",
+            "whatsapp_instance",
+            Some(instance.id.to_string()),
+            Some(instance.tenant_id),
+            serde_json::json!({
+                "chat_id": sent.chat_id,
+                "message_id": sent.id
+            }),
+        )
+        .await?;
+    Ok((StatusCode::CREATED, Json(sent)))
+}
+
+async fn list_audit_logs(
+    State(state): State<AppState>,
+    auth: AuthContext,
+) -> ApiResult<Json<Vec<evolution_core::AuditLog>>> {
+    Ok(Json(state.store.list_audit_logs(auth.scope).await?))
+}
+
+#[derive(Deserialize)]
+struct IssueTokenRequest {
+    scope: String,
+    tenant_id: Option<String>,
+}
+
+#[derive(Serialize)]
+struct IssueTokenResponse {
+    token_id: String,
+    token: String,
+    scope: AuthScope,
+}
+
+async fn issue_token(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Json(body): Json<IssueTokenRequest>,
+) -> ApiResult<(StatusCode, Json<IssueTokenResponse>)> {
+    let requested = match body.scope.as_str() {
+        "overseer" => AuthScope::Overseer {
+            organization_id: auth.scope.organization_id(),
+        },
+        "tenant" => {
+            let tenant_raw = body
+                .tenant_id
+                .ok_or_else(|| ApiError::bad_request("tenant_id is required for tenant scope"))?;
+            AuthScope::Tenant {
+                organization_id: auth.scope.organization_id(),
+                tenant_id: parse_tenant_id(&tenant_raw)?,
+            }
+        }
+        _ => return Err(ApiError::bad_request("scope must be overseer or tenant")),
+    };
+    let issued = state
+        .store
+        .issue_token_for_caller(auth.scope, requested)
+        .await?;
+    state
+        .store
+        .append_audit(
+            &auth,
+            "token.issue",
+            "scoped_token",
+            Some(issued.record.id.to_string()),
+            issued.record.scope.tenant_id(),
+            serde_json::json!({ "scope": issued.record.scope }),
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(IssueTokenResponse {
+            token_id: issued.record.id.to_string(),
+            token: issued.raw_token,
+            scope: issued.record.scope,
+        }),
+    ))
+}
+
+#[derive(Deserialize)]
+struct BootstrapRequest {
+    secret: String,
+    organization_name: String,
+    tenant_name: String,
+}
+
+#[derive(Serialize)]
+struct BootstrapResponse {
+    organization: Organization,
+    tenant: Tenant,
+    overseer_token: String,
+    tenant_token: String,
+}
+
+async fn bootstrap(
+    State(state): State<AppState>,
+    Json(body): Json<BootstrapRequest>,
+) -> ApiResult<(StatusCode, Json<BootstrapResponse>)> {
+    let expected = state
+        .bootstrap_secret
+        .as_deref()
+        .ok_or_else(ApiError::not_found)?;
+    if body.secret != expected {
+        return Err(ApiError::unauthorized());
+    }
+    if state.store.organization_count().await? > 0 {
+        return Err(ApiError::conflict("database is already bootstrapped"));
+    }
+    let organization = state
+        .store
+        .insert_organization(body.organization_name.trim())
+        .await?;
+    let tenant = state
+        .store
+        .insert_tenant(organization.id, body.tenant_name.trim())
+        .await?;
+    let overseer = state
+        .store
+        .issue_token(AuthScope::Overseer {
+            organization_id: organization.id,
+        })
+        .await?;
+    let tenant_token = state
+        .store
+        .issue_token(AuthScope::Tenant {
+            organization_id: organization.id,
+            tenant_id: tenant.id,
+        })
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(BootstrapResponse {
+            organization,
+            tenant,
+            overseer_token: overseer.raw_token,
+            tenant_token: tenant_token.raw_token,
+        }),
+    ))
+}
+
+async fn resolve_instance(
+    state: &AppState,
+    auth: &AuthContext,
+    instance_id: &str,
+) -> ApiResult<WhatsAppInstance> {
+    let instance_id = parse_instance_id(instance_id)?;
+    Ok(state.store.get_instance(auth.scope, instance_id).await?)
+}
+
+fn parse_tenant_id(raw: &str) -> ApiResult<TenantId> {
+    raw.parse()
+        .map_err(|_| ApiError::bad_request("tenant_id must be a UUID"))
+}
+
+fn parse_instance_id(raw: &str) -> ApiResult<InstanceId> {
+    raw.parse()
+        .map_err(|_| ApiError::bad_request("instance_id must be a UUID"))
+}

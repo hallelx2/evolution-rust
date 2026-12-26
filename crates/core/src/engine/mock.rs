@@ -1,0 +1,140 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use tokio::sync::Mutex;
+
+use super::{
+    Chat, EngineError, InstanceStatus, Message, SendTextRequest, SentMessage, WhatsAppEngine,
+};
+
+#[derive(Debug, Default, Clone)]
+struct InstanceData {
+    state: String,
+    chats: Vec<Chat>,
+    messages: HashMap<String, Vec<Message>>,
+}
+
+/// Deterministic in-memory engine for tests and local development.
+#[derive(Debug, Clone, Default)]
+pub struct MockEngine {
+    inner: Arc<Mutex<HashMap<String, InstanceData>>>,
+}
+
+impl MockEngine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn seed_instance(&self, instance_name: &str, state: &str) {
+        let mut guard = self.inner.lock().await;
+        guard.insert(
+            instance_name.to_string(),
+            InstanceData {
+                state: state.to_string(),
+                chats: Vec::new(),
+                messages: HashMap::new(),
+            },
+        );
+    }
+
+    pub async fn seed_chat(&self, instance_name: &str, chat: Chat) {
+        let mut guard = self.inner.lock().await;
+        let entry = guard.entry(instance_name.to_string()).or_default();
+        if entry.state.is_empty() {
+            entry.state = "open".to_string();
+        }
+        entry.messages.entry(chat.remote_jid.clone()).or_default();
+        entry.chats.push(chat);
+    }
+
+    pub async fn seed_message(&self, instance_name: &str, message: Message) {
+        let mut guard = self.inner.lock().await;
+        let entry = guard.entry(instance_name.to_string()).or_default();
+        if entry.state.is_empty() {
+            entry.state = "open".to_string();
+        }
+        entry
+            .messages
+            .entry(message.chat_id.clone())
+            .or_default()
+            .push(message);
+    }
+}
+
+#[async_trait]
+impl WhatsAppEngine for MockEngine {
+    async fn instance_status(&self, instance_name: &str) -> Result<InstanceStatus, EngineError> {
+        let guard = self.inner.lock().await;
+        let data = guard
+            .get(instance_name)
+            .ok_or_else(|| EngineError::UnknownInstance(instance_name.to_string()))?;
+        Ok(InstanceStatus {
+            instance_name: instance_name.to_string(),
+            state: data.state.clone(),
+        })
+    }
+
+    async fn list_chats(&self, instance_name: &str) -> Result<Vec<Chat>, EngineError> {
+        let guard = self.inner.lock().await;
+        let data = guard
+            .get(instance_name)
+            .ok_or_else(|| EngineError::UnknownInstance(instance_name.to_string()))?;
+        Ok(data.chats.clone())
+    }
+
+    async fn get_messages(
+        &self,
+        instance_name: &str,
+        chat_id: &str,
+    ) -> Result<Vec<Message>, EngineError> {
+        let guard = self.inner.lock().await;
+        let data = guard
+            .get(instance_name)
+            .ok_or_else(|| EngineError::UnknownInstance(instance_name.to_string()))?;
+        Ok(data.messages.get(chat_id).cloned().unwrap_or_default())
+    }
+
+    async fn send_text(
+        &self,
+        instance_name: &str,
+        request: SendTextRequest,
+    ) -> Result<SentMessage, EngineError> {
+        let mut guard = self.inner.lock().await;
+        let data = guard
+            .get_mut(instance_name)
+            .ok_or_else(|| EngineError::UnknownInstance(instance_name.to_string()))?;
+        let chat_id = if request.to.contains('@') {
+            request.to.clone()
+        } else {
+            format!("{}@s.whatsapp.net", request.to)
+        };
+        let id = format!(
+            "mock-{}",
+            data.messages.values().map(Vec::len).sum::<usize>() + 1
+        );
+        let message = Message {
+            id: id.clone(),
+            chat_id: chat_id.clone(),
+            from_me: true,
+            text: Some(request.text.clone()),
+            timestamp: Some(0),
+        };
+        data.messages
+            .entry(chat_id.clone())
+            .or_default()
+            .push(message);
+        if !data.chats.iter().any(|chat| chat.remote_jid == chat_id) {
+            data.chats.push(Chat {
+                remote_jid: chat_id.clone(),
+                name: None,
+                unread_count: Some(0),
+            });
+        }
+        Ok(SentMessage {
+            id,
+            chat_id,
+            text: request.text,
+        })
+    }
+}

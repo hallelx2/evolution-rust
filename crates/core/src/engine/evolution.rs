@@ -1,0 +1,405 @@
+use async_trait::async_trait;
+use reqwest::header::{HeaderMap, HeaderValue};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use super::{
+    Chat, EngineError, InstanceStatus, Message, SendTextRequest, SentMessage, WhatsAppEngine,
+};
+
+/// Evolution API `v2.3.7` REST adapter.
+///
+/// Endpoints:
+/// - `GET  /instance/connectionState/{instance}`
+/// - `POST /chat/findChats/{instance}`
+/// - `POST /chat/findMessages/{instance}`
+/// - `POST /message/sendText/{instance}`
+///
+/// Authentication uses the `apikey` header.
+#[derive(Clone)]
+pub struct EvolutionAdapter {
+    client: reqwest::Client,
+    base_url: String,
+    api_key: String,
+}
+
+impl EvolutionAdapter {
+    pub fn new(
+        base_url: impl Into<String>,
+        api_key: impl Into<String>,
+    ) -> Result<Self, EngineError> {
+        let client = reqwest::Client::builder()
+            .build()
+            .map_err(|err| EngineError::Http(err.to_string()))?;
+        Ok(Self {
+            client,
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            api_key: api_key.into(),
+        })
+    }
+
+    fn headers(&self) -> Result<HeaderMap, EngineError> {
+        let mut headers = HeaderMap::new();
+        let value = HeaderValue::from_str(&self.api_key)
+            .map_err(|err| EngineError::Http(format!("invalid apikey header: {err}")))?;
+        headers.insert("apikey", value);
+        Ok(headers)
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base_url)
+    }
+
+    async fn send(&self, request: reqwest::RequestBuilder) -> Result<Value, EngineError> {
+        let response = request
+            .headers(self.headers()?)
+            .send()
+            .await
+            .map_err(|err| EngineError::Http(err.to_string()))?;
+        let status = response.status();
+        let body = response
+            .text()
+            .await
+            .map_err(|err| EngineError::Http(err.to_string()))?;
+        if !status.is_success() {
+            return Err(EngineError::Status {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        serde_json::from_str(&body).map_err(|err| EngineError::Parse(err.to_string()))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ConnectionStateResponse {
+    instance: ConnectionStateInstance,
+}
+
+#[derive(Debug, Deserialize)]
+struct ConnectionStateInstance {
+    #[serde(rename = "instanceName")]
+    instance_name: String,
+    state: String,
+}
+
+#[async_trait]
+impl WhatsAppEngine for EvolutionAdapter {
+    async fn instance_status(&self, instance_name: &str) -> Result<InstanceStatus, EngineError> {
+        let path = format!("/instance/connectionState/{instance_name}");
+        let value = self.send(self.client.get(self.url(&path))).await?;
+        let parsed: ConnectionStateResponse =
+            serde_json::from_value(value).map_err(|err| EngineError::Parse(err.to_string()))?;
+        Ok(InstanceStatus {
+            instance_name: parsed.instance.instance_name,
+            state: parsed.instance.state,
+        })
+    }
+
+    async fn list_chats(&self, instance_name: &str) -> Result<Vec<Chat>, EngineError> {
+        let path = format!("/chat/findChats/{instance_name}");
+        let value = self
+            .send(self.client.post(self.url(&path)).json(&json!({
+                "where": {},
+            })))
+            .await?;
+        parse_chats(value)
+    }
+
+    async fn get_messages(
+        &self,
+        instance_name: &str,
+        chat_id: &str,
+    ) -> Result<Vec<Message>, EngineError> {
+        let path = format!("/chat/findMessages/{instance_name}");
+        let value = self
+            .send(self.client.post(self.url(&path)).json(&json!({
+                "where": {
+                    "key": { "remoteJid": chat_id }
+                }
+            })))
+            .await?;
+        parse_messages(value, chat_id)
+    }
+
+    async fn send_text(
+        &self,
+        instance_name: &str,
+        request: SendTextRequest,
+    ) -> Result<SentMessage, EngineError> {
+        let path = format!("/message/sendText/{instance_name}");
+        let value = self
+            .send(self.client.post(self.url(&path)).json(&json!({
+                "number": request.to,
+                "text": request.text,
+            })))
+            .await?;
+        parse_sent(value, &request)
+    }
+}
+
+fn parse_chats(value: Value) -> Result<Vec<Chat>, EngineError> {
+    let items = match value {
+        Value::Array(items) => items,
+        Value::Object(map) => map
+            .get("chats")
+            .and_then(Value::as_array)
+            .cloned()
+            .ok_or_else(|| EngineError::Parse("expected chat array".into()))?,
+        _ => return Err(EngineError::Parse("expected chat array".into())),
+    };
+    items.into_iter().map(parse_chat).collect()
+}
+
+fn parse_chat(value: Value) -> Result<Chat, EngineError> {
+    let remote_jid = value
+        .get("remoteJid")
+        .or_else(|| value.get("id"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| EngineError::Parse("chat missing remoteJid".into()))?
+        .to_string();
+    let name = value
+        .get("pushName")
+        .or_else(|| value.get("name"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let unread_count = value.get("unreadCount").and_then(Value::as_i64);
+    Ok(Chat {
+        remote_jid,
+        name,
+        unread_count,
+    })
+}
+
+fn parse_messages(value: Value, fallback_chat: &str) -> Result<Vec<Message>, EngineError> {
+    let records = if let Some(records) = value
+        .get("messages")
+        .and_then(|messages| messages.get("records"))
+        .and_then(Value::as_array)
+    {
+        records.clone()
+    } else if let Some(records) = value.as_array() {
+        records.clone()
+    } else {
+        return Err(EngineError::Parse("expected messages.records".into()));
+    };
+    records
+        .into_iter()
+        .map(|record| parse_message(record, fallback_chat))
+        .collect()
+}
+
+fn parse_message(value: Value, fallback_chat: &str) -> Result<Message, EngineError> {
+    let id = value
+        .get("id")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            value
+                .get("key")
+                .and_then(|key| key.get("id"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("")
+        .to_string();
+    let chat_id = value
+        .get("key")
+        .and_then(|key| key.get("remoteJid"))
+        .and_then(Value::as_str)
+        .unwrap_or(fallback_chat)
+        .to_string();
+    let from_me = value
+        .get("fromMe")
+        .or_else(|| value.get("key").and_then(|key| key.get("fromMe")))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let text = extract_text(&value);
+    let timestamp = value
+        .get("timestamp")
+        .or_else(|| value.get("messageTimestamp"))
+        .and_then(Value::as_i64);
+    Ok(Message {
+        id,
+        chat_id,
+        from_me,
+        text,
+        timestamp,
+    })
+}
+
+fn extract_text(value: &Value) -> Option<String> {
+    if let Some(text) = value.get("text").and_then(Value::as_str) {
+        return Some(text.to_string());
+    }
+    let message = value.get("message")?;
+    message
+        .get("conversation")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            message
+                .get("extendedTextMessage")
+                .and_then(|ext| ext.get("text"))
+                .and_then(Value::as_str)
+        })
+        .map(ToOwned::to_owned)
+}
+
+fn parse_sent(value: Value, request: &SendTextRequest) -> Result<SentMessage, EngineError> {
+    let id = value
+        .get("key")
+        .and_then(|key| key.get("id"))
+        .and_then(Value::as_str)
+        .or_else(|| value.get("id").and_then(Value::as_str))
+        .unwrap_or("unknown")
+        .to_string();
+    let chat_id = value
+        .get("key")
+        .and_then(|key| key.get("remoteJid"))
+        .and_then(Value::as_str)
+        .unwrap_or(&request.to)
+        .to_string();
+    Ok(SentMessage {
+        id,
+        chat_id,
+        text: request.text.clone(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::WhatsAppEngine;
+    use wiremock::matchers::{body_json, header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn adapter(server: &MockServer) -> EvolutionAdapter {
+        EvolutionAdapter::new(server.uri(), "test-api-key").unwrap()
+    }
+
+    #[tokio::test]
+    async fn instance_status_sends_apikey_and_parses_state() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/instance/connectionState/acme-line"))
+            .and(header("apikey", "test-api-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "instance": { "instanceName": "acme-line", "state": "open" }
+            })))
+            .mount(&server)
+            .await;
+
+        let status = adapter(&server)
+            .await
+            .instance_status("acme-line")
+            .await
+            .unwrap();
+        assert_eq!(status.instance_name, "acme-line");
+        assert_eq!(status.state, "open");
+    }
+
+    #[tokio::test]
+    async fn list_chats_posts_find_chats_payload() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/findChats/acme-line"))
+            .and(header("apikey", "test-api-key"))
+            .and(body_json(json!({ "where": {} })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {
+                    "remoteJid": "5511999999999@s.whatsapp.net",
+                    "pushName": "Ada",
+                    "unreadCount": 2
+                }
+            ])))
+            .mount(&server)
+            .await;
+
+        let chats = adapter(&server)
+            .await
+            .list_chats("acme-line")
+            .await
+            .unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].remote_jid, "5511999999999@s.whatsapp.net");
+        assert_eq!(chats[0].name.as_deref(), Some("Ada"));
+        assert_eq!(chats[0].unread_count, Some(2));
+    }
+
+    #[tokio::test]
+    async fn get_messages_posts_remote_jid_filter() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/findMessages/acme-line"))
+            .and(header("apikey", "test-api-key"))
+            .and(body_json(json!({
+                "where": { "key": { "remoteJid": "5511999999999@s.whatsapp.net" } }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "messages": {
+                    "total": 1,
+                    "pages": 1,
+                    "currentPage": 1,
+                    "records": [{
+                        "id": "msg-1",
+                        "key": {
+                            "remoteJid": "5511999999999@s.whatsapp.net",
+                            "fromMe": false,
+                            "id": "msg-1"
+                        },
+                        "message": { "conversation": "hello" },
+                        "fromMe": false,
+                        "timestamp": 1710000000
+                    }]
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let messages = adapter(&server)
+            .await
+            .get_messages("acme-line", "5511999999999@s.whatsapp.net")
+            .await
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].id, "msg-1");
+        assert_eq!(messages[0].text.as_deref(), Some("hello"));
+        assert!(!messages[0].from_me);
+    }
+
+    #[tokio::test]
+    async fn send_text_posts_number_and_text() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/message/sendText/acme-line"))
+            .and(header("apikey", "test-api-key"))
+            .and(body_json(json!({
+                "number": "5511999999999",
+                "text": "hello from rust"
+            })))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "key": {
+                    "remoteJid": "5511999999999@s.whatsapp.net",
+                    "fromMe": true,
+                    "id": "sent-1"
+                },
+                "message": { "conversation": "hello from rust" },
+                "status": "PENDING"
+            })))
+            .mount(&server)
+            .await;
+
+        let sent = adapter(&server)
+            .await
+            .send_text(
+                "acme-line",
+                SendTextRequest {
+                    to: "5511999999999".into(),
+                    text: "hello from rust".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(sent.id, "sent-1");
+        assert_eq!(sent.chat_id, "5511999999999@s.whatsapp.net");
+        assert_eq!(sent.text, "hello from rust");
+    }
+}

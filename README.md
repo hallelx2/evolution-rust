@@ -1,2 +1,36 @@
 # evolution-rust
-Multi-tenant WhatsApp control plane in Rust, embedded Overseer UI, and stateless MCP server (2026-07-28) for Evolution API.
+
+Multi-tenant WhatsApp control plane in Rust, embedded Overseer UI, and a
+stateless MCP server for Evolution API.
+
+## Layout
+
+| Path | Role |
+|---|---|
+| `crates/core` | Domain types, SQLite store, scoped repositories, `WhatsAppEngine` |
+| `crates/server` | HTTP API, bearer auth, tenant isolation, audit log |
+| `crates/mcp-worker` | Placeholder for Slice 2 (stateless MCP + Cloudflare Worker) |
+| `ui/` | Placeholder for Slice 4 (embedded Overseer UI) |
+| `bench/` | Placeholder for Slice 5 (benchmark harness) |
+
+## Run
+
+```bash
+cargo run -p evolution-server
+```
+
+Environment:
+
+- `DATABASE_URL` — SQLite URL (default `sqlite:evolution.db?mode=rwc`)
+- `BIND_ADDR` — listen address (default `127.0.0.1:8080`)
+- `WHATSAPP_ENGINE` — `mock` (default) or `evolution`
+- `EVOLUTION_BASE_URL` / `EVOLUTION_API_KEY` — required when `WHATSAPP_ENGINE=evolution`
+- `BOOTSTRAP_SECRET` — optional; enables `POST /api/bootstrap` on an empty database
+
+## Test
+
+```bash
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
