@@ -13,6 +13,7 @@ struct InstanceData {
     state: String,
     chats: Vec<Chat>,
     messages: HashMap<String, Vec<Message>>,
+    fail_sends: bool,
 }
 
 /// Deterministic in-memory engine for tests and local development.
@@ -34,6 +35,7 @@ impl MockEngine {
                 state: state.to_string(),
                 chats: Vec::new(),
                 messages: HashMap::new(),
+                fail_sends: false,
             },
         );
     }
@@ -59,6 +61,36 @@ impl MockEngine {
             .entry(message.chat_id.clone())
             .or_default()
             .push(message);
+    }
+
+    pub async fn set_instance_state(&self, instance_name: &str, state: &str) {
+        let mut guard = self.inner.lock().await;
+        let entry = guard.entry(instance_name.to_string()).or_default();
+        entry.state = state.to_string();
+    }
+
+    pub async fn set_send_failure(&self, instance_name: &str, fail: bool) {
+        let mut guard = self.inner.lock().await;
+        let entry = guard.entry(instance_name.to_string()).or_default();
+        if entry.state.is_empty() {
+            entry.state = "open".to_string();
+        }
+        entry.fail_sends = fail;
+    }
+
+    pub async fn outbound_messages(&self, instance_name: &str) -> Vec<Message> {
+        let guard = self.inner.lock().await;
+        guard
+            .get(instance_name)
+            .map(|data| {
+                data.messages
+                    .values()
+                    .flatten()
+                    .filter(|message| message.from_me)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 }
 
@@ -104,6 +136,11 @@ impl WhatsAppEngine for MockEngine {
         let data = guard
             .get_mut(instance_name)
             .ok_or_else(|| EngineError::UnknownInstance(instance_name.to_string()))?;
+        if data.fail_sends {
+            return Err(EngineError::Http(format!(
+                "mock send failure for {instance_name}"
+            )));
+        }
         let chat_id = if request.to.contains('@') {
             request.to.clone()
         } else {

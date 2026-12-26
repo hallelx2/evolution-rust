@@ -26,6 +26,8 @@ Environment:
 - `WHATSAPP_ENGINE` — `mock` (default) or `evolution`
 - `EVOLUTION_BASE_URL` / `EVOLUTION_API_KEY` — required when `WHATSAPP_ENGINE=evolution`
 - `BOOTSTRAP_SECRET` — optional; enables `POST /api/bootstrap` on an empty database
+- `WORKER_DISABLED` — set to `1` to skip the paced outbound worker
+- `WORKER_ERROR_SPIKE_THRESHOLD` — consecutive send errors that open the per-instance circuit breaker (default `3`)
 
 ## Test
 

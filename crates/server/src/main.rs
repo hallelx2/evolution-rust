@@ -1,5 +1,5 @@
 use evolution_core::Store;
-use evolution_server::{app, engine_from_env, AppState};
+use evolution_server::{app, engine_from_env, worker, AppState};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
@@ -16,6 +16,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let engine = engine_from_env().await.map_err(|err| err.to_string())?;
     let mut state = AppState::new(store, engine);
     state.bootstrap_secret = std::env::var("BOOTSTRAP_SECRET").ok();
+    if std::env::var("WORKER_DISABLED").ok().as_deref() != Some("1") {
+        worker::spawn_worker(state.clone(), worker::WorkerConfig::from_env());
+    }
 
     let listener = TcpListener::bind(&bind_addr).await?;
     tracing::info!("listening on {bind_addr}");
