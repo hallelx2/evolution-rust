@@ -1,0 +1,155 @@
+{
+  "generated_at": "2026-12-26T14:40:26Z",
+  "methodology": {
+    "latency_samples": 40,
+    "burst_messages": 200,
+    "instance_counts": [
+      1,
+      10,
+      50
+    ],
+    "rust_engine": "mock",
+    "node_target": "local-baseline",
+    "node_process": "local node-baseline process"
+  },
+  "targets": {
+    "evolution_rust": {
+      "cold_start_ms": 25.081072999910248,
+      "artifact_bytes": 8262344,
+      "memory": {
+        "1": {
+          "idle_rss_kb": 9500,
+          "active_rss_kb": 9660,
+          "idle_rss_kb_per_instance": 9500.0,
+          "active_rss_kb_per_instance": 9660.0
+        },
+        "10": {
+          "idle_rss_kb": 9484,
+          "active_rss_kb": 9620,
+          "idle_rss_kb_per_instance": 948.4,
+          "active_rss_kb_per_instance": 962.0
+        },
+        "50": {
+          "idle_rss_kb": 9880,
+          "active_rss_kb": 10012,
+          "idle_rss_kb_per_instance": 197.6,
+          "active_rss_kb_per_instance": 200.24
+        }
+      },
+      "latency": {
+        "instance_status": {
+          "count": 40.0,
+          "min_ms": 0.27960499994605925,
+          "max_ms": 0.5612349999637445,
+          "mean_ms": 0.33034452499691724,
+          "p50_ms": 0.32148899998674096,
+          "p95_ms": 0.38177555005063335,
+          "p99_ms": 0.534509469943032
+        },
+        "list_chats": {
+          "count": 40.0,
+          "min_ms": 0.2890729999762698,
+          "max_ms": 0.5164300000615185,
+          "mean_ms": 0.32638009999743645,
+          "p50_ms": 0.3220620000092822,
+          "p95_ms": 0.3658877000134453,
+          "p99_ms": 0.45882037001547354
+        },
+        "get_messages": {
+          "count": 40.0,
+          "min_ms": 0.26546100002633466,
+          "max_ms": 0.5456290000438457,
+          "mean_ms": 0.3291500500040456,
+          "p50_ms": 0.3145854999502262,
+          "p95_ms": 0.43492305000540904,
+          "p99_ms": 0.5080708300579316
+        },
+        "send_text": {
+          "count": 40.0,
+          "min_ms": 0.3582760000426788,
+          "max_ms": 0.6420380000236037,
+          "mean_ms": 0.48818917499318104,
+          "p50_ms": 0.4812280000123792,
+          "p95_ms": 0.6261855999468935,
+          "p99_ms": 0.6408469400275862
+        }
+      },
+      "burst": {
+        "messages": 200,
+        "elapsed_s": 0.124797209999997,
+        "msgs_per_sec": 1602.5999299183436,
+        "cpu_pct": 72.11699684632546,
+        "peak_rss_kb": 10212
+      }
+    },
+    "node": {
+      "cold_start_ms": 44.33189900009893,
+      "artifact_bytes": 124728450,
+      "memory": {
+        "1": {
+          "idle_rss_kb": 48388,
+          "active_rss_kb": 48920,
+          "idle_rss_kb_per_instance": 48388.0,
+          "active_rss_kb_per_instance": 48920.0
+        },
+        "10": {
+          "idle_rss_kb": 49356,
+          "active_rss_kb": 50028,
+          "idle_rss_kb_per_instance": 4935.6,
+          "active_rss_kb_per_instance": 5002.8
+        },
+        "50": {
+          "idle_rss_kb": 50016,
+          "active_rss_kb": 55980,
+          "idle_rss_kb_per_instance": 1000.32,
+          "active_rss_kb_per_instance": 1119.6
+        }
+      },
+      "latency": {
+        "instance_status": {
+          "count": 40.0,
+          "min_ms": 0.16429400000106398,
+          "max_ms": 1.3463450000017474,
+          "mean_ms": 0.3237558500131854,
+          "p50_ms": 0.2073150000114765,
+          "p95_ms": 0.7102269500308007,
+          "p99_ms": 1.154989549993388
+        },
+        "list_chats": {
+          "count": 40.0,
+          "min_ms": 0.1687930000571214,
+          "max_ms": 0.4432870000528055,
+          "mean_ms": 0.2152957750013229,
+          "p50_ms": 0.2055164999887893,
+          "p95_ms": 0.32690464998950086,
+          "p99_ms": 0.43767217001914105
+        },
+        "get_messages": {
+          "count": 40.0,
+          "min_ms": 0.2043999999159496,
+          "max_ms": 0.4239109999844004,
+          "mean_ms": 0.25667019999104923,
+          "p50_ms": 0.24710299999242125,
+          "p95_ms": 0.31985754999936933,
+          "p99_ms": 0.3972576199987543
+        },
+        "send_text": {
+          "count": 40.0,
+          "min_ms": 0.20064500006355956,
+          "max_ms": 0.39583199998105556,
+          "mean_ms": 0.23655072501469476,
+          "p50_ms": 0.22368599996980265,
+          "p95_ms": 0.3005349000318346,
+          "p99_ms": 0.36875781001185715
+        }
+      },
+      "burst": {
+        "messages": 200,
+        "elapsed_s": 0.05827283299993269,
+        "msgs_per_sec": 3432.1310583995637,
+        "cpu_pct": 85.80327645998909,
+        "peak_rss_kb": 57552
+      }
+    }
+  }
+}

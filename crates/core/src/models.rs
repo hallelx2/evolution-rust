@@ -118,7 +118,7 @@ pub struct AuditLog {
     pub created_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct AuthContext {
     pub token_id: TokenId,
     pub scope: AuthScope,

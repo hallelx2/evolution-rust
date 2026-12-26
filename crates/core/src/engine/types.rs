@@ -8,6 +8,14 @@ pub struct InstanceStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PairingQr {
+    pub instance_name: String,
+    pub state: String,
+    pub code: Option<String>,
+    pub base64: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Chat {
     pub remote_jid: String,
     pub name: Option<String>,

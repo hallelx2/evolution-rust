@@ -21,6 +21,14 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+whatsapp-rust = { workspace = true, optional = true }
+
+[features]
+default = []
+## Live `whatsapp-rust` crate binding. The `WhatsappRustEngine` adapter and
+## simulated transport always compile so CI can run conformance tests without
+## WhatsApp credentials. Enable this feature to pair a real session.
+native-whatsapp-rust = ["dep:whatsapp-rust"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

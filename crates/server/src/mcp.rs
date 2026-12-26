@@ -7,11 +7,16 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use evolution_core::{
-    AuthContext, CoreError, InstanceId, SendTextRequest, StagedSendStatus, TenantId,
+    AuthContext, CalendarSlotId, CampaignId, CoreError, InstanceId, SendTextRequest,
+    StagedSendStatus, TenantId,
 };
 use serde_json::{json, Map, Value};
 
 use crate::error::ApiError;
+use crate::outreach_routes::{
+    self, AddRecipientsInput, CreateCampaignInput, DraftCalendarInput, DraftSequenceInput,
+    PlanCalendarInput, RescheduleInput,
+};
 use crate::AppState;
 
 const PROTOCOL_VERSION: &str = "2026-07-28";
@@ -61,11 +66,7 @@ async fn handle_mcp(
     }
 
     let id = parsed.get("id").cloned();
-    let method = parsed
-        .get("method")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    let method = parsed.get("method").and_then(Value::as_str).unwrap_or("");
     if method.is_empty() {
         return json_rpc_http(
             StatusCode::BAD_REQUEST,
@@ -79,7 +80,7 @@ async fn handle_mcp(
     }
     let id = id.unwrap_or(Value::Null);
 
-    if let Err(error) = validate_protocol_and_headers(&headers, &parsed, &method) {
+    if let Err(error) = validate_protocol_and_headers(&headers, &parsed, method) {
         let status = if error.code == -32601 {
             StatusCode::NOT_FOUND
         } else {
@@ -88,7 +89,7 @@ async fn handle_mcp(
         return json_rpc_http(status, rpc_error(id, error.code, &error.message));
     }
 
-    match dispatch(&state, &auth, &method, parsed.get("params")).await {
+    match dispatch(&state, &auth, method, parsed.get("params")).await {
         Ok(result) => json_rpc_http(StatusCode::OK, rpc_result(id, result)),
         Err(RpcFail::Http { status, body }) => json_rpc_http(status, with_id(body, id)),
         Err(RpcFail::Rpc { code, message }) => {
@@ -381,6 +382,150 @@ fn tool_definitions() -> Vec<Value> {
                 "additionalProperties": false
             }),
         ),
+        tool(
+            "add_recipients",
+            "Add recipient phone numbers or JIDs to a draft campaign in the authenticated tenant scope.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "campaign_id": { "type": "string", "description": "Campaign UUID" },
+                    "recipients": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Recipient phone numbers or JIDs"
+                    }
+                },
+                "required": ["campaign_id", "recipients"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "create_campaign",
+            "Create a draft outreach campaign bound to an owned WhatsApp instance.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "instance_id": { "type": "string", "description": "WhatsApp instance UUID" },
+                    "name": { "type": "string", "description": "Campaign name" },
+                    "tenant_id": { "type": "string", "description": "Required for overseer tokens" }
+                },
+                "required": ["instance_id", "name"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "draft_calendar_item",
+            "Draft the outbound body for a planned calendar slot.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "slot_id": { "type": "string", "description": "Calendar slot UUID" },
+                    "body": { "type": "string", "description": "Draft message body" }
+                },
+                "required": ["slot_id", "body"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "draft_sequence",
+            "Replace the draft message sequence for a campaign that is still in draft.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "campaign_id": { "type": "string", "description": "Campaign UUID" },
+                    "steps": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "body": { "type": "string" },
+                                "delay_secs": { "type": "integer" }
+                            },
+                            "required": ["body"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["campaign_id", "steps"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "get_calendar",
+            "List content-calendar slots visible to the authenticated tenant or overseer scope.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tenant_id": { "type": "string", "description": "Optional tenant filter for overseer tokens" },
+                    "from": { "type": "string", "description": "Inclusive RFC3339 lower bound" },
+                    "to": { "type": "string", "description": "Inclusive RFC3339 upper bound" }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "pause_campaign",
+            "Pause a sending campaign in the authenticated tenant scope.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "campaign_id": { "type": "string", "description": "Campaign UUID" }
+                },
+                "required": ["campaign_id"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "plan_calendar_slots",
+            "Plan one or more content-calendar slots for an owned instance.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tenant_id": { "type": "string", "description": "Required for overseer tokens" },
+                    "slots": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "instance_id": { "type": "string" },
+                                "recipient": { "type": "string" },
+                                "title": { "type": "string" },
+                                "scheduled_at": { "type": "string" }
+                            },
+                            "required": ["instance_id", "recipient", "title", "scheduled_at"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["slots"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "reschedule_slot",
+            "Move a calendar slot that has not been queued or sent.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "slot_id": { "type": "string", "description": "Calendar slot UUID" },
+                    "scheduled_at": { "type": "string", "description": "New RFC3339 send time" }
+                },
+                "required": ["slot_id", "scheduled_at"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "submit_campaign_for_approval",
+            "Submit a draft campaign for human approval after recipients and a sequence exist.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "campaign_id": { "type": "string", "description": "Campaign UUID" }
+                },
+                "required": ["campaign_id"],
+                "additionalProperties": false
+            }),
+        ),
     ];
     tools.sort_by(|a, b| {
         a.get("name")
@@ -414,19 +559,28 @@ async fn tools_call(
             code: -32602,
             message: "Invalid params: tool name is required".into(),
         })?;
-    let arguments = params
-        .get("arguments")
-        .cloned()
-        .unwrap_or_else(|| Value::Object(Map::new()));
+    let empty_arguments = Value::Object(Map::new());
+    let arguments = params.get("arguments").unwrap_or(&empty_arguments);
 
     match name {
-        "list_instances" => tool_list_instances(state, auth, &arguments).await,
-        "instance_health" => tool_instance_health(state, auth, &arguments).await,
-        "list_threads" => tool_list_threads(state, auth, &arguments).await,
-        "get_thread_context" => tool_get_thread_context(state, auth, &arguments).await,
-        "search_messages" => tool_search_messages(state, auth, &arguments).await,
-        "upsert_contact_notes" => tool_upsert_contact_notes(state, auth, &arguments).await,
-        "stage_send" => tool_stage_send(state, auth, &arguments).await,
+        "list_instances" => tool_list_instances(state, auth, arguments).await,
+        "instance_health" => tool_instance_health(state, auth, arguments).await,
+        "list_threads" => tool_list_threads(state, auth, arguments).await,
+        "get_thread_context" => tool_get_thread_context(state, auth, arguments).await,
+        "search_messages" => tool_search_messages(state, auth, arguments).await,
+        "upsert_contact_notes" => tool_upsert_contact_notes(state, auth, arguments).await,
+        "stage_send" => tool_stage_send(state, auth, arguments).await,
+        "create_campaign" => tool_create_campaign(state, auth, arguments).await,
+        "add_recipients" => tool_add_recipients(state, auth, arguments).await,
+        "draft_sequence" => tool_draft_sequence(state, auth, arguments).await,
+        "submit_campaign_for_approval" => {
+            tool_submit_campaign_for_approval(state, auth, arguments).await
+        }
+        "pause_campaign" => tool_pause_campaign(state, auth, arguments).await,
+        "plan_calendar_slots" => tool_plan_calendar_slots(state, auth, arguments).await,
+        "draft_calendar_item" => tool_draft_calendar_item(state, auth, arguments).await,
+        "reschedule_slot" => tool_reschedule_slot(state, auth, arguments).await,
+        "get_calendar" => tool_get_calendar(state, auth, arguments).await,
         other => Err(RpcFail::Rpc {
             code: -32602,
             message: format!("Unknown tool: {other}"),
@@ -697,6 +851,172 @@ async fn tool_stage_send(
         "instance_id": instance.id,
         "sent": sent
     })))
+}
+
+async fn tool_create_campaign(
+    state: &AppState,
+    auth: &AuthContext,
+    arguments: &Value,
+) -> Result<Value, RpcFail> {
+    let input: CreateCampaignInput = parse_tool_args(arguments)?;
+    match outreach_routes::create_campaign(state, auth, input).await {
+        Ok(campaign) => Ok(tool_ok(json!({ "campaign": campaign }))),
+        Err(err) => api_to_tool(err),
+    }
+}
+
+async fn tool_add_recipients(
+    state: &AppState,
+    auth: &AuthContext,
+    arguments: &Value,
+) -> Result<Value, RpcFail> {
+    let campaign_id = parse_campaign_id(required_str(arguments, "campaign_id")?)?;
+    let input: AddRecipientsInput = parse_tool_args(arguments)?;
+    match outreach_routes::add_recipients(state, auth, campaign_id, input.recipients).await {
+        Ok(recipients) => Ok(tool_ok(json!({ "recipients": recipients }))),
+        Err(err) => api_to_tool(err),
+    }
+}
+
+async fn tool_draft_sequence(
+    state: &AppState,
+    auth: &AuthContext,
+    arguments: &Value,
+) -> Result<Value, RpcFail> {
+    let campaign_id = parse_campaign_id(required_str(arguments, "campaign_id")?)?;
+    let input: DraftSequenceInput = parse_tool_args(arguments)?;
+    match outreach_routes::draft_sequence(state, auth, campaign_id, input.steps).await {
+        Ok(steps) => Ok(tool_ok(json!({ "steps": steps }))),
+        Err(err) => api_to_tool(err),
+    }
+}
+
+async fn tool_submit_campaign_for_approval(
+    state: &AppState,
+    auth: &AuthContext,
+    arguments: &Value,
+) -> Result<Value, RpcFail> {
+    let campaign_id = parse_campaign_id(required_str(arguments, "campaign_id")?)?;
+    match outreach_routes::submit_campaign_for_approval(state, auth, campaign_id).await {
+        Ok(campaign) => Ok(tool_ok(json!({ "campaign": campaign }))),
+        Err(err) => api_to_tool(err),
+    }
+}
+
+async fn tool_pause_campaign(
+    state: &AppState,
+    auth: &AuthContext,
+    arguments: &Value,
+) -> Result<Value, RpcFail> {
+    let campaign_id = parse_campaign_id(required_str(arguments, "campaign_id")?)?;
+    match outreach_routes::pause_campaign(state, auth, campaign_id).await {
+        Ok(campaign) => Ok(tool_ok(json!({ "campaign": campaign }))),
+        Err(err) => api_to_tool(err),
+    }
+}
+
+async fn tool_plan_calendar_slots(
+    state: &AppState,
+    auth: &AuthContext,
+    arguments: &Value,
+) -> Result<Value, RpcFail> {
+    let input: PlanCalendarInput = parse_tool_args(arguments)?;
+    match outreach_routes::plan_calendar_slots(state, auth, input).await {
+        Ok(slots) => Ok(tool_ok(json!({ "slots": slots }))),
+        Err(err) => api_to_tool(err),
+    }
+}
+
+async fn tool_draft_calendar_item(
+    state: &AppState,
+    auth: &AuthContext,
+    arguments: &Value,
+) -> Result<Value, RpcFail> {
+    let slot_id = parse_slot_id(required_str(arguments, "slot_id")?)?;
+    let input: DraftCalendarInput = parse_tool_args(arguments)?;
+    match outreach_routes::draft_calendar_item(state, auth, slot_id, &input.body).await {
+        Ok(slot) => Ok(tool_ok(json!({ "slot": slot }))),
+        Err(err) => api_to_tool(err),
+    }
+}
+
+async fn tool_reschedule_slot(
+    state: &AppState,
+    auth: &AuthContext,
+    arguments: &Value,
+) -> Result<Value, RpcFail> {
+    let slot_id = parse_slot_id(required_str(arguments, "slot_id")?)?;
+    let input: RescheduleInput = parse_tool_args(arguments)?;
+    match outreach_routes::reschedule_slot(state, auth, slot_id, input.scheduled_at).await {
+        Ok(slot) => Ok(tool_ok(json!({ "slot": slot }))),
+        Err(err) => api_to_tool(err),
+    }
+}
+
+async fn tool_get_calendar(
+    state: &AppState,
+    auth: &AuthContext,
+    arguments: &Value,
+) -> Result<Value, RpcFail> {
+    let tenant_id = optional_tenant_id(arguments)?;
+    let from = optional_rfc3339(arguments, "from")?;
+    let to = optional_rfc3339(arguments, "to")?;
+    match outreach_routes::get_calendar(state, auth, tenant_id, from, to).await {
+        Ok(slots) => Ok(tool_ok(json!({ "slots": slots }))),
+        Err(err) => api_to_tool(err),
+    }
+}
+
+fn parse_tool_args<T: serde::de::DeserializeOwned>(arguments: &Value) -> Result<T, RpcFail> {
+    T::deserialize(arguments).map_err(|err| RpcFail::Rpc {
+        code: -32602,
+        message: format!("Invalid params: {err}"),
+    })
+}
+
+fn parse_campaign_id(raw: &str) -> Result<CampaignId, RpcFail> {
+    raw.parse().map_err(|_| RpcFail::Rpc {
+        code: -32602,
+        message: "campaign_id must be a UUID".into(),
+    })
+}
+
+fn parse_slot_id(raw: &str) -> Result<CalendarSlotId, RpcFail> {
+    raw.parse().map_err(|_| RpcFail::Rpc {
+        code: -32602,
+        message: "slot_id must be a UUID".into(),
+    })
+}
+
+fn optional_rfc3339(
+    arguments: &Value,
+    key: &str,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, RpcFail> {
+    match arguments.get(key).and_then(Value::as_str) {
+        Some(raw) if !raw.trim().is_empty() => raw.parse().map(Some).map_err(|_| RpcFail::Rpc {
+            code: -32602,
+            message: format!("{key} must be an RFC3339 timestamp"),
+        }),
+        _ => Ok(None),
+    }
+}
+
+fn api_to_tool(err: ApiError) -> Result<Value, RpcFail> {
+    match err.status {
+        StatusCode::UNAUTHORIZED => Err(RpcFail::Http {
+            status: StatusCode::UNAUTHORIZED,
+            body: rpc_error(Value::Null, -32600, "unauthorized"),
+        }),
+        StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => Err(RpcFail::Rpc {
+            code: -32602,
+            message: "resource is not available in the authenticated tenant scope".into(),
+        }),
+        StatusCode::BAD_REQUEST | StatusCode::CONFLICT => Ok(tool_err(err.message)),
+        _ => Err(RpcFail::Rpc {
+            code: -32603,
+            message: "internal persistence error".into(),
+        }),
+    }
 }
 
 async fn resolve_owned_instance(

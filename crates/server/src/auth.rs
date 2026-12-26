@@ -44,7 +44,7 @@ impl FromRequestParts<AppState> for AuthContext {
         parts
             .extensions
             .get::<AuthContext>()
-            .cloned()
+            .copied()
             .ok_or_else(ApiError::unauthorized)
     }
 }

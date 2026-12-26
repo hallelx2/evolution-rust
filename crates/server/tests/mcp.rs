@@ -275,12 +275,21 @@ async fn tools_list_is_deterministically_ordered() {
     assert_eq!(
         names,
         vec![
+            "add_recipients",
+            "create_campaign",
+            "draft_calendar_item",
+            "draft_sequence",
+            "get_calendar",
             "get_thread_context",
             "instance_health",
             "list_instances",
             "list_threads",
+            "pause_campaign",
+            "plan_calendar_slots",
+            "reschedule_slot",
             "search_messages",
             "stage_send",
+            "submit_campaign_for_approval",
             "upsert_contact_notes"
         ]
     );
@@ -674,4 +683,51 @@ async fn service_secret_is_enforced_when_configured() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["result"]["resultType"], "complete");
+}
+
+#[tokio::test]
+async fn mcp_campaign_tools_enforce_tenant_isolation() {
+    let fixture = seed().await;
+    let (status, created) = call_tool(
+        &fixture,
+        &fixture.tenant_a_token,
+        "create_campaign",
+        json!({
+            "instance_id": fixture.instance_a_id,
+            "name": "Tenant A launch"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(created["result"]["isError"], false);
+    let campaign_id = created["result"]["structuredContent"]["campaign"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (cross_status, cross) = call_tool(
+        &fixture,
+        &fixture.tenant_b_token,
+        "add_recipients",
+        json!({
+            "campaign_id": campaign_id,
+            "recipients": ["5511888888888"]
+        }),
+    )
+    .await;
+    assert_eq!(cross_status, StatusCode::OK);
+    assert_eq!(cross["error"]["code"], -32602);
+
+    let (foreign_status, foreign) = call_tool(
+        &fixture,
+        &fixture.tenant_a_token,
+        "create_campaign",
+        json!({
+            "instance_id": fixture.instance_b_id,
+            "name": "should fail"
+        }),
+    )
+    .await;
+    assert_eq!(foreign_status, StatusCode::OK);
+    assert_eq!(foreign["error"]["code"], -32602);
 }

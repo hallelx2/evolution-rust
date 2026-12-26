@@ -11,3 +11,7 @@ crates/mcp-worker/.wrangler
 !.env.example
 .idea
 .vscode
+ui/node_modules
+ui/.vite
+whatsapp-rust-sessions
+/tmp/evolution-rust-bench-*

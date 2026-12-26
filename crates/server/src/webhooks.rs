@@ -1,0 +1,513 @@
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use evolution_core::{
+    AuthContext, InboundMessage, InstanceId, NewInboundMessage, PairingQr, TenantId,
+    WebhookSubscription,
+};
+use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::Sha256;
+use subtle::ConstantTimeEq;
+
+use crate::error::{ApiError, ApiResult};
+use crate::AppState;
+
+type HmacSha256 = Hmac<Sha256>;
+
+const MAX_DELIVERY_ATTEMPTS: i64 = 3;
+
+pub fn public_router() -> Router<AppState> {
+    Router::new().route(
+        "/webhooks/evolution/{instance_id}",
+        post(receive_evolution_webhook),
+    )
+}
+
+pub fn api_router() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/api/webhooks/subscriptions",
+            get(list_subscriptions).post(create_subscription),
+        )
+        .route("/api/webhooks/deliveries", get(list_deliveries))
+        .route("/api/inbound-messages", get(list_inbound_messages))
+        .route(
+            "/api/instances/{instance_id}/webhook-secret",
+            post(rotate_webhook_secret),
+        )
+        .route("/api/instances/{instance_id}/qr", get(instance_qr))
+}
+
+async fn receive_evolution_webhook(
+    State(state): State<AppState>,
+    Path(instance_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<(StatusCode, Json<WebhookAck>)> {
+    let instance_id = parse_instance_id(&instance_id)?;
+    let auth = match state.store.webhook_instance_auth(instance_id).await {
+        Ok(auth) => auth,
+        Err(_) => return Err(webhook_unauthorized()),
+    };
+    let Some(secret) = auth.secret.as_deref() else {
+        return Err(webhook_unauthorized());
+    };
+    if !verify_webhook_auth(secret, &headers, &body) {
+        return Err(webhook_unauthorized());
+    }
+
+    let payload: Value = serde_json::from_slice(&body)
+        .map_err(|_| ApiError::bad_request("webhook body must be JSON"))?;
+    let payload_json = std::str::from_utf8(&body).ok().map(str::to_string);
+    if !is_messages_upsert(&payload) {
+        return Ok((
+            StatusCode::OK,
+            Json(WebhookAck {
+                status: "ignored",
+                inserted: 0,
+                duplicates: 0,
+            }),
+        ));
+    }
+
+    let mut inserted = 0usize;
+    let mut duplicates = 0usize;
+    for item in upsert_items(&payload) {
+        let Some(normalized) =
+            normalize_upsert(&auth.instance, item, &payload, payload_json.clone())
+        else {
+            continue;
+        };
+        let result = state.store.insert_inbound_message(normalized).await?;
+        if result.inserted {
+            inserted += 1;
+            dispatch_to_subscribers(&state, &result.message).await?;
+        } else {
+            duplicates += 1;
+        }
+    }
+
+    Ok((
+        StatusCode::OK,
+        Json(WebhookAck {
+            status: "accepted",
+            inserted,
+            duplicates,
+        }),
+    ))
+}
+
+#[derive(Serialize)]
+struct WebhookAck {
+    status: &'static str,
+    inserted: usize,
+    duplicates: usize,
+}
+
+#[derive(Deserialize)]
+struct TenantQuery {
+    tenant_id: Option<String>,
+    instance_id: Option<String>,
+}
+
+async fn list_inbound_messages(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Query(query): Query<TenantQuery>,
+) -> ApiResult<Json<Vec<InboundMessage>>> {
+    let tenant_id = query
+        .tenant_id
+        .as_deref()
+        .map(parse_tenant_id)
+        .transpose()?;
+    let instance_id = query
+        .instance_id
+        .as_deref()
+        .map(parse_instance_id)
+        .transpose()?;
+    Ok(Json(
+        state
+            .store
+            .list_inbound_messages(auth.scope, tenant_id, instance_id)
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct CreateSubscriptionRequest {
+    url: String,
+    tenant_id: Option<String>,
+}
+
+async fn create_subscription(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Json(body): Json<CreateSubscriptionRequest>,
+) -> ApiResult<(StatusCode, Json<WebhookSubscription>)> {
+    let tenant_id = resolve_subscription_tenant(&auth, body.tenant_id.as_deref())?;
+    let subscription = state
+        .store
+        .create_webhook_subscription(auth.scope, tenant_id, &body.url)
+        .await?;
+    state
+        .store
+        .append_audit(
+            &auth,
+            "webhook.subscription.create",
+            "webhook_subscription",
+            Some(subscription.id.to_string()),
+            Some(subscription.tenant_id),
+            json!({ "url": subscription.url }),
+        )
+        .await?;
+    Ok((StatusCode::CREATED, Json(subscription)))
+}
+
+async fn list_subscriptions(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Query(query): Query<TenantQuery>,
+) -> ApiResult<Json<Vec<WebhookSubscription>>> {
+    let tenant_id = query
+        .tenant_id
+        .as_deref()
+        .map(parse_tenant_id)
+        .transpose()?;
+    Ok(Json(
+        state
+            .store
+            .list_webhook_subscriptions(auth.scope, tenant_id)
+            .await?,
+    ))
+}
+
+async fn list_deliveries(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Query(query): Query<TenantQuery>,
+) -> ApiResult<Json<Vec<evolution_core::WebhookDelivery>>> {
+    let tenant_id = query
+        .tenant_id
+        .as_deref()
+        .map(parse_tenant_id)
+        .transpose()?;
+    Ok(Json(
+        state
+            .store
+            .list_webhook_deliveries(auth.scope, tenant_id)
+            .await?,
+    ))
+}
+
+#[derive(Serialize)]
+struct RotateSecretResponse {
+    instance_id: String,
+    secret: String,
+}
+
+async fn rotate_webhook_secret(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(instance_id): Path<String>,
+) -> ApiResult<(StatusCode, Json<RotateSecretResponse>)> {
+    let instance_id = parse_instance_id(&instance_id)?;
+    let (instance, secret) = state
+        .store
+        .rotate_webhook_secret(auth.scope, instance_id)
+        .await?;
+    state
+        .store
+        .append_audit(
+            &auth,
+            "webhook.secret.rotate",
+            "whatsapp_instance",
+            Some(instance.id.to_string()),
+            Some(instance.tenant_id),
+            json!({ "rotated": true }),
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(RotateSecretResponse {
+            instance_id: instance.id.to_string(),
+            secret,
+        }),
+    ))
+}
+
+async fn instance_qr(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(instance_id): Path<String>,
+) -> ApiResult<Json<PairingQr>> {
+    let instance_id = parse_instance_id(&instance_id)?;
+    let instance = state.store.get_instance(auth.scope, instance_id).await?;
+    let qr = state
+        .engine
+        .pairing_qr(&instance.engine_name)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(Json(qr))
+}
+
+async fn dispatch_to_subscribers(state: &AppState, message: &InboundMessage) -> ApiResult<()> {
+    let subscriptions = state
+        .store
+        .list_subscriptions_for_tenant(message.tenant_id)
+        .await?;
+    let event = normalized_event(message);
+    for subscription in subscriptions {
+        let mut delivery = state
+            .store
+            .insert_webhook_delivery(&subscription, Some(message.id), "messages.upsert", &event)
+            .await?;
+        for attempt in 1..=MAX_DELIVERY_ATTEMPTS {
+            delivery.attempts = attempt;
+            match state.http.post(&subscription.url).json(&event).send().await {
+                Ok(response) => {
+                    let code = response.status().as_u16() as i64;
+                    if response.status().is_success() {
+                        state
+                            .store
+                            .record_webhook_delivery_attempt(
+                                delivery.id,
+                                "delivered",
+                                attempt,
+                                Some(code),
+                                None,
+                            )
+                            .await?;
+                        break;
+                    }
+                    let failed = attempt == MAX_DELIVERY_ATTEMPTS;
+                    state
+                        .store
+                        .record_webhook_delivery_attempt(
+                            delivery.id,
+                            if failed { "failed" } else { "pending" },
+                            attempt,
+                            Some(code),
+                            Some(format!("subscriber returned HTTP {code}")),
+                        )
+                        .await?;
+                }
+                Err(err) => {
+                    let failed = attempt == MAX_DELIVERY_ATTEMPTS;
+                    state
+                        .store
+                        .record_webhook_delivery_attempt(
+                            delivery.id,
+                            if failed { "failed" } else { "pending" },
+                            attempt,
+                            None,
+                            Some(err.to_string()),
+                        )
+                        .await?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn normalized_event(message: &InboundMessage) -> Value {
+    json!({
+        "id": message.id.to_string(),
+        "event": "messages.upsert",
+        "organization_id": message.organization_id.to_string(),
+        "tenant_id": message.tenant_id.to_string(),
+        "instance_id": message.instance_id.to_string(),
+        "provider_message_id": message.provider_message_id,
+        "chat_id": message.chat_id,
+        "from_me": message.from_me,
+        "push_name": message.push_name,
+        "text": message.text,
+        "timestamp": message.message_timestamp,
+    })
+}
+
+fn verify_webhook_auth(secret: &str, headers: &HeaderMap, body: &[u8]) -> bool {
+    if let Some(presented) = header_secret(headers) {
+        if constant_time_eq(presented.as_bytes(), secret.as_bytes()) {
+            return true;
+        }
+    }
+    if let Some(signature) = header_signature(headers) {
+        return verify_hmac(secret, body, &signature);
+    }
+    false
+}
+
+fn header_secret(headers: &HeaderMap) -> Option<String> {
+    for name in [
+        "x-webhook-secret",
+        "x-evolution-secret",
+        "x-evolution-webhook-secret",
+    ] {
+        if let Some(value) = headers.get(name).and_then(|item| item.to_str().ok()) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn header_signature(headers: &HeaderMap) -> Option<String> {
+    for name in [
+        "x-hub-signature-256",
+        "x-webhook-signature",
+        "x-evolution-signature",
+    ] {
+        if let Some(value) = headers.get(name).and_then(|item| item.to_str().ok()) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn verify_hmac(secret: &str, body: &[u8], signature: &str) -> bool {
+    let hex_sig = signature
+        .strip_prefix("sha256=")
+        .or_else(|| signature.strip_prefix("SHA256="))
+        .unwrap_or(signature);
+    let Ok(expected) = hex::decode(hex_sig) else {
+        return false;
+    };
+    let Ok(mut mac) = HmacSha256::new_from_slice(secret.as_bytes()) else {
+        return false;
+    };
+    mac.update(body);
+    mac.verify_slice(&expected).is_ok()
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    bool::from(left.ct_eq(right))
+}
+
+fn is_messages_upsert(payload: &Value) -> bool {
+    let event = payload
+        .get("event")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .replace(['.', '-'], "_");
+    event == "messages_upsert"
+}
+
+fn upsert_items(payload: &Value) -> Vec<&Value> {
+    match payload.get("data") {
+        Some(Value::Array(items)) => items.iter().collect(),
+        Some(item) => vec![item],
+        None => vec![payload],
+    }
+}
+
+fn normalize_upsert(
+    instance: &evolution_core::WhatsAppInstance,
+    item: &Value,
+    envelope: &Value,
+    payload_json: Option<String>,
+) -> Option<NewInboundMessage> {
+    let key = item.get("key").unwrap_or(item);
+    let provider_message_id = key
+        .get("id")
+        .or_else(|| item.get("id"))
+        .and_then(Value::as_str)?
+        .to_string();
+    if provider_message_id.trim().is_empty() {
+        return None;
+    }
+    let chat_id = key
+        .get("remoteJid")
+        .or_else(|| item.get("chat_id"))
+        .or_else(|| item.get("remoteJid"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_string();
+    let from_me = key
+        .get("fromMe")
+        .or_else(|| item.get("from_me"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let text = extract_text(item);
+    let timestamp = item
+        .get("messageTimestamp")
+        .or_else(|| item.get("timestamp"))
+        .and_then(Value::as_i64);
+    Some(NewInboundMessage {
+        instance: instance.clone(),
+        provider_message_id,
+        chat_id,
+        from_me,
+        push_name: item
+            .get("pushName")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        text,
+        message_timestamp: timestamp,
+        payload: envelope.clone(),
+        payload_json,
+    })
+}
+
+fn extract_text(item: &Value) -> Option<String> {
+    let message = item.get("message").unwrap_or(item);
+    message
+        .get("conversation")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            message
+                .get("extendedTextMessage")
+                .and_then(|ext| ext.get("text"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| item.get("text").and_then(Value::as_str))
+        .map(ToOwned::to_owned)
+}
+
+fn resolve_subscription_tenant(auth: &AuthContext, requested: Option<&str>) -> ApiResult<TenantId> {
+    match (auth.scope.tenant_id(), requested) {
+        (Some(tenant_id), None) => Ok(tenant_id),
+        (Some(tenant_id), Some(raw)) => {
+            let requested = parse_tenant_id(raw)?;
+            if requested != tenant_id {
+                return Err(ApiError::forbidden());
+            }
+            Ok(tenant_id)
+        }
+        (None, Some(raw)) => parse_tenant_id(raw),
+        (None, None) => Err(ApiError::bad_request(
+            "tenant_id is required for overseer webhook subscriptions",
+        )),
+    }
+}
+
+fn webhook_unauthorized() -> ApiError {
+    ApiError {
+        status: StatusCode::UNAUTHORIZED,
+        code: "unauthorized",
+        message: "missing or invalid webhook secret".into(),
+    }
+}
+
+fn parse_tenant_id(raw: &str) -> ApiResult<TenantId> {
+    raw.parse()
+        .map_err(|_| ApiError::bad_request("tenant_id must be a UUID"))
+}
+
+fn parse_instance_id(raw: &str) -> ApiResult<InstanceId> {
+    raw.parse()
+        .map_err(|_| ApiError::bad_request("instance_id must be a UUID"))
+}
