@@ -13,8 +13,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite:evolution.db?mode=rwc".into());
     let bind_addr = std::env::var("BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let store = Store::connect(&database_url).await?;
-    let engine = engine_from_env().await.map_err(|err| err.to_string())?;
-    let mut state = AppState::new(store, engine);
+    let selection = engine_from_env().await.map_err(|err| err.to_string())?;
+    let mut state = AppState::from_selection(store, selection);
     state.bootstrap_secret = std::env::var("BOOTSTRAP_SECRET").ok();
 
     let listener = TcpListener::bind(&bind_addr).await?;

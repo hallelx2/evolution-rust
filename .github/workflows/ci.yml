@@ -27,3 +27,9 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: cargo test
         run: cargo test --workspace
+      - name: native whatsapp-rust feature
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsqlite3-dev pkg-config
+          cargo clippy -p evolution-core -p evolution-server --features native-whatsapp-rust --all-targets -- -D warnings
+          cargo test -p evolution-core --features native-whatsapp-rust

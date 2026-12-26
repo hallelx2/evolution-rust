@@ -9,8 +9,9 @@ pub mod store;
 
 pub use auth::{generate_token, hash_token};
 pub use engine::{
-    Chat, EngineError, EvolutionAdapter, InstanceStatus, Message, MockEngine, SendTextRequest,
-    SentMessage, WhatsAppEngine,
+    select_engine_from_env, Chat, EngineError, EngineKind, EngineSelection, EvolutionAdapter,
+    InstanceStatus, Message, MockEngine, NativeTransport, SendTextRequest, SentMessage,
+    SimulatedTransport, WhatsAppEngine, WhatsappRustEngine,
 };
 pub use error::{CoreError, Result};
 pub use ids::{AuditLogId, InstanceId, OrganizationId, TenantId, TokenId};

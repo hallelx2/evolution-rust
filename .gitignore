@@ -8,3 +8,5 @@
 !.env.example
 .idea
 .vscode
+whatsapp-rust-sessions
+/tmp/evolution-rust-bench-*
