@@ -1,50 +1,218 @@
-import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import {
+  useEffect,
+  useMemo,
+  useState,
+  type FormEvent,
+  type ReactNode,
+} from "react";
 import {
   api,
   getToken,
   setToken,
   type Approval,
+  type ApprovalDetail,
   type AuditLog,
   type CalendarSlot,
   type Campaign,
+  type CampaignDetail,
   type Chat,
+  type FleetOverview,
   type InboundMessage,
   type Instance,
-  type InstanceStatus,
   type Me,
   type Message,
-  type Organization,
   type PairingQr,
+  type RateLimit,
   type Tenant,
+  type TokenMeta,
+  type WebhookDelivery,
+  type WebhookSub,
 } from "./api";
 
-type View = "fleet" | "inbox" | "outreach" | "approvals" | "audit";
+type View =
+  | "fleet"
+  | "inbox"
+  | "approvals"
+  | "campaigns"
+  | "calendar"
+  | "safety"
+  | "access"
+  | "audit";
 
-const NAV: { id: View; label: string; hint: string }[] = [
-  { id: "fleet", label: "Fleet", hint: "Orgs, tenants, numbers" },
-  { id: "inbox", label: "Inbox", hint: "Tenant-scoped threads" },
-  { id: "outreach", label: "Outreach", hint: "Campaigns & calendar" },
-  { id: "approvals", label: "Approvals", hint: "Staged agent sends" },
-  { id: "audit", label: "Audit", hint: "Append-only trail" },
-];
+const NAV: { group: string; items: { id: View; path: string; label: string }[] }[] =
+  [
+    {
+      group: "Operate",
+      items: [
+        { id: "fleet", path: "/", label: "Fleet" },
+        { id: "inbox", path: "/inbox", label: "Inbox" },
+      ],
+    },
+    {
+      group: "Outreach",
+      items: [
+        { id: "approvals", path: "/approvals", label: "Approvals" },
+        { id: "campaigns", path: "/campaigns", label: "Campaigns" },
+        { id: "calendar", path: "/calendar", label: "Calendar" },
+      ],
+    },
+    {
+      group: "Governance",
+      items: [
+        { id: "safety", path: "/safety", label: "Safety" },
+        { id: "access", path: "/access", label: "Access" },
+        { id: "audit", path: "/audit", label: "Audit" },
+      ],
+    },
+  ];
+
+function NavIcon({ id }: { id: View }) {
+  const common = {
+    width: 16,
+    height: 16,
+    viewBox: "0 0 24 24",
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: 1.5,
+    strokeLinecap: "round" as const,
+    strokeLinejoin: "round" as const,
+    "aria-hidden": true,
+  };
+  if (id === "fleet") {
+    return (
+      <svg {...common}>
+        <rect x="3" y="4" width="7" height="7" rx="1.5" />
+        <rect x="14" y="4" width="7" height="7" rx="1.5" />
+        <rect x="3" y="13" width="7" height="7" rx="1.5" />
+        <rect x="14" y="13" width="7" height="7" rx="1.5" />
+      </svg>
+    );
+  }
+  if (id === "inbox") {
+    return (
+      <svg {...common}>
+        <path d="M4 6h16v12H4z" />
+        <path d="M4 13h4l2 3h4l2-3h4" />
+      </svg>
+    );
+  }
+  if (id === "approvals") {
+    return (
+      <svg {...common}>
+        <path d="M9 11l2 2 4-4" />
+        <rect x="4" y="4" width="16" height="16" rx="2" />
+      </svg>
+    );
+  }
+  if (id === "campaigns") {
+    return (
+      <svg {...common}>
+        <path d="M4 10v4h3l6 4V6L7 10H4z" />
+        <path d="M16 9.5a4 4 0 010 5" />
+      </svg>
+    );
+  }
+  if (id === "calendar") {
+    return (
+      <svg {...common}>
+        <rect x="4" y="5" width="16" height="15" rx="2" />
+        <path d="M8 3v4M16 3v4M4 10h16" />
+      </svg>
+    );
+  }
+  if (id === "safety") {
+    return (
+      <svg {...common}>
+        <path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6l8-3z" />
+      </svg>
+    );
+  }
+  if (id === "access") {
+    return (
+      <svg {...common}>
+        <circle cx="8" cy="12" r="3" />
+        <path d="M11 12h9M17 12v3" />
+      </svg>
+    );
+  }
+  return (
+    <svg {...common}>
+      <path d="M8 6h12M8 12h12M8 18h12" />
+      <path d="M4 6h.01M4 12h.01M4 18h.01" />
+    </svg>
+  );
+}
+
+const PATH_VIEW: Record<string, View> = {
+  "/": "fleet",
+  "/inbox": "inbox",
+  "/approvals": "approvals",
+  "/campaigns": "campaigns",
+  "/calendar": "calendar",
+  "/safety": "safety",
+  "/access": "access",
+  "/audit": "audit",
+};
 
 export default function App() {
   const [tokenInput, setTokenInput] = useState(getToken() ?? "");
   const [me, setMe] = useState<Me | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [view, setView] = useState<View>("fleet");
-  const [navOpen, setNavOpen] = useState(false);
+  const [view, setView] = useState<View>(PATH_VIEW[window.location.pathname] ?? "fleet");
+  const [collapsed, setCollapsed] = useState(
+    typeof window !== "undefined" ? window.innerWidth < 768 : false,
+  );
+  const [theme, setTheme] = useState<"dark" | "light">(
+    (document.documentElement.getAttribute("data-theme") as "dark" | "light") ||
+      "dark",
+  );
+  const [tenants, setTenants] = useState<Tenant[]>([]);
+  const [tenantScope, setTenantScope] = useState("");
+  const [palette, setPalette] = useState(false);
+  const [alert, setAlert] = useState<string | null>(null);
 
   useEffect(() => {
-    const path = window.location.pathname.replace(/^\//, "") as View | "";
-    if (NAV.some((item) => item.id === path)) setView(path as View);
+    const onPop = () =>
+      setView(PATH_VIEW[window.location.pathname] ?? "fleet");
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setPalette((open) => !open);
+      }
+      if (event.key === "Escape") setPalette(false);
+    };
+    const onResize = () => {
+      if (window.innerWidth < 768) setCollapsed(true);
+    };
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("resize", onResize);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("resize", onResize);
+    };
   }, []);
 
   useEffect(() => {
     if (!getToken()) return;
     api
       .me()
-      .then(setMe)
+      .then(async (next) => {
+        setMe(next);
+        const [tenantRows, overview] = await Promise.all([
+          api.tenants(),
+          api.fleetOverview().catch(() => null),
+        ]);
+        setTenants(tenantRows);
+        if (next.scope.kind !== "overseer") setTenantScope(next.scope.tenant_id);
+        if (overview?.open_breakers) setAlert("breaker open");
+        else if (overview?.paused) setAlert("paused");
+        else setAlert(null);
+      })
       .catch(() => {
         setToken(null);
         setMe(null);
@@ -52,9 +220,18 @@ export default function App() {
   }, []);
 
   function navigate(next: View) {
+    const path = NAV.flatMap((group) => group.items).find((item) => item.id === next)
+      ?.path;
     setView(next);
-    setNavOpen(false);
-    window.history.replaceState({}, "", next === "fleet" ? "/" : `/${next}`);
+    window.history.pushState({}, "", path ?? "/");
+    setPalette(false);
+  }
+
+  function toggleTheme() {
+    const next = theme === "dark" ? "light" : "dark";
+    setTheme(next);
+    document.documentElement.setAttribute("data-theme", next);
+    localStorage.setItem("overseer.theme", next);
   }
 
   async function login(event: FormEvent) {
@@ -62,7 +239,9 @@ export default function App() {
     setError(null);
     setToken(tokenInput.trim());
     try {
-      setMe(await api.me());
+      const next = await api.me();
+      setMe(next);
+      setTenants(await api.tenants());
     } catch (err) {
       setToken(null);
       setMe(null);
@@ -73,279 +252,367 @@ export default function App() {
   if (!me) {
     return (
       <main className="mx-auto flex min-h-screen max-w-md flex-col justify-center px-6">
-        <p className="text-xs font-semibold tracking-[0.28em] text-emerald-400 uppercase">
-          Evolution Overseer
+        <p className="text-xs font-semibold tracking-[0.18em] text-[var(--accent)] uppercase">
+          Overseer
         </p>
-        <h1 className="mt-3 text-3xl font-semibold tracking-tight text-white">
-          Sign in to the control plane
-        </h1>
-        <p className="mt-2 text-sm leading-6 text-slate-400">
-          Paste a scoped bearer token. The UI talks only to this binary&apos;s
-          `/api` routes.
+        <h1 className="mt-3 text-2xl font-semibold">Sign in</h1>
+        <p className="mt-2 text-sm text-[var(--text-2)]">
+          Paste a scoped bearer token to open the control plane.
         </p>
         <form onSubmit={login} className="mt-8 space-y-4">
-          <label className="block text-sm text-slate-300">
+          <label className="block text-sm text-[var(--text-2)]">
             Bearer token
             <input
               value={tokenInput}
               onChange={(event) => setTokenInput(event.target.value)}
-              className="mt-2 w-full rounded-xl border border-slate-700 bg-slate-950/70 px-3 py-2.5 text-sm text-white outline-none ring-emerald-400/40 focus:ring-2"
+              className="input mt-2 w-full border border-[var(--line)] bg-[var(--surface)] px-3 py-2 text-sm"
               placeholder="evr_..."
               autoComplete="off"
             />
           </label>
-          {error ? <p className="text-sm text-rose-300">{error}</p> : null}
+          {error ? <p className="text-sm text-[var(--red)]">{error}</p> : null}
           <button
             type="submit"
-            className="w-full rounded-xl bg-emerald-400 px-4 py-2.5 text-sm font-semibold text-slate-950 hover:bg-emerald-300"
+            className="btn w-full bg-[var(--accent)] px-4 py-2 text-sm font-semibold text-[var(--accent-ink)]"
           >
-            Enter Overseer
+            Continue
           </button>
         </form>
       </main>
     );
   }
 
+  const sidebar = collapsed ? 64 : 232;
+
   return (
-    <div className="min-h-screen lg:grid lg:grid-cols-[260px_1fr]">
-      <aside
-        className={`border-b border-slate-800 bg-slate-950/70 lg:border-r lg:border-b-0 ${
-          navOpen ? "block" : "hidden lg:block"
-        }`}
-      >
-        <div className="flex items-center justify-between px-5 py-5">
-          <div>
-            <p className="text-[11px] font-semibold tracking-[0.28em] text-emerald-400 uppercase">
-              Overseer
-            </p>
-            <p className="mt-1 text-sm text-slate-400">
-              {me.scope.kind === "overseer" ? "Organization scope" : "Tenant scope"}
-            </p>
-          </div>
+    <div className="min-h-screen" style={{ display: "grid", gridTemplateColumns: `${sidebar}px 1fr` }}>
+      <aside className="border-r border-[var(--line)] bg-[var(--surface)]">
+        <div className="flex items-center justify-between px-3 py-4">
+          {!collapsed ? (
+            <div>
+              <p className="text-[11px] font-semibold tracking-[0.16em] text-[var(--accent)] uppercase">
+                Overseer
+              </p>
+              <p className="text-xs text-[var(--text-3)]">
+                {me.scope.kind === "overseer"
+                  ? "Organization"
+                  : me.scope.kind === "tenant"
+                    ? "Tenant"
+                    : "Instance"}
+              </p>
+            </div>
+          ) : null}
+          <button
+            className="btn border border-[var(--line)] px-2 py-1 text-xs"
+            onClick={() => setCollapsed((value) => !value)}
+          >
+            {collapsed ? ">" : "<"}
+          </button>
         </div>
-        <nav className="space-y-1 px-3 pb-4">
-          {NAV.map((item) => (
-            <button
-              key={item.id}
-              onClick={() => navigate(item.id)}
-              className={`flex w-full flex-col rounded-xl px-3 py-2.5 text-left ${
-                view === item.id
-                  ? "bg-emerald-400/10 text-white"
-                  : "text-slate-300 hover:bg-slate-900"
-              }`}
-            >
-              <span className="text-sm font-medium">{item.label}</span>
-              <span className="text-xs text-slate-500">{item.hint}</span>
-            </button>
+        <nav className="space-y-4 px-2 pb-4">
+          {NAV.map((group) => (
+            <div key={group.group}>
+              {!collapsed ? (
+                <p className="px-2 pb-1 text-[11px] tracking-[0.14em] text-[var(--text-3)] uppercase">
+                  {group.group}
+                </p>
+              ) : null}
+              {group.items.map((item) => (
+                <button
+                  key={item.id}
+                  onClick={() => navigate(item.id)}
+                  aria-label={item.label}
+                  className={`mb-1 flex w-full items-center gap-2 rounded-[8px] px-2 py-2 text-left text-sm ${
+                    view === item.id
+                      ? "bg-[var(--elevated)] text-[var(--accent)]"
+                      : "text-[var(--text-2)] hover:bg-[var(--hover)]"
+                  }`}
+                >
+                  <NavIcon id={item.id} />
+                  {collapsed ? null : item.label}
+                </button>
+              ))}
+            </div>
           ))}
         </nav>
-        <div className="px-5 pb-5">
-          <button
-            onClick={() => {
-              setToken(null);
-              setMe(null);
-            }}
-            className="text-xs text-slate-500 hover:text-slate-300"
-          >
-            Sign out
-          </button>
-        </div>
       </aside>
-      <div>
-        <header className="flex items-center justify-between border-b border-slate-800 px-4 py-3 lg:hidden">
-          <p className="text-sm font-semibold text-white">Overseer</p>
-          <button
-            onClick={() => setNavOpen((open) => !open)}
-            className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-200"
-          >
-            Menu
-          </button>
+      <div className="min-w-0">
+        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line)] px-4 py-3">
+          <div className="flex items-center gap-2">
+            <select
+              value={tenantScope}
+              disabled={me.scope.kind !== "overseer"}
+              onChange={(event) => setTenantScope(event.target.value)}
+              className="input border border-[var(--line)] bg-[var(--surface)] px-2 py-1.5 text-sm"
+            >
+              {me.scope.kind === "overseer" ? (
+                <option value="">All tenants</option>
+              ) : null}
+              {tenants.map((tenant) => (
+                <option key={tenant.id} value={tenant.id}>
+                  {tenant.name}
+                </option>
+              ))}
+            </select>
+            {alert ? (
+              <span className="badge bg-[var(--red)]/15 px-2 py-1 text-xs text-[var(--red)]">
+                {alert}
+              </span>
+            ) : null}
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              className="btn border border-[var(--line)] px-2 py-1 text-xs text-[var(--text-2)]"
+              onClick={() => setPalette(true)}
+            >
+              Cmd+K
+            </button>
+            <button
+              className="btn border border-[var(--line)] px-2 py-1 text-xs"
+              onClick={toggleTheme}
+            >
+              {theme === "dark" ? "Light" : "Dark"}
+            </button>
+            <button
+              className="text-xs text-[var(--text-3)]"
+              onClick={() => {
+                setToken(null);
+                setMe(null);
+              }}
+            >
+              Sign out
+            </button>
+          </div>
         </header>
-        <main className="px-4 py-6 sm:px-8">
-          {view === "fleet" ? <FleetView me={me} /> : null}
-          {view === "inbox" ? <InboxView me={me} /> : null}
-          {view === "outreach" ? <OutreachView /> : null}
+        <main className="px-4 py-5">
+          {view === "fleet" ? <FleetView tenantScope={tenantScope} tenants={tenants} /> : null}
+          {view === "inbox" ? <InboxView tenantScope={tenantScope} /> : null}
           {view === "approvals" ? <ApprovalsView /> : null}
-          {view === "audit" ? <AuditView me={me} /> : null}
+          {view === "campaigns" ? <CampaignsView tenantScope={tenantScope} /> : null}
+          {view === "calendar" ? <CalendarView tenantScope={tenantScope} /> : null}
+          {view === "safety" ? <SafetyView tenantScope={tenantScope} /> : null}
+          {view === "access" ? <AccessView me={me} tenants={tenants} /> : null}
+          {view === "audit" ? <AuditView tenants={tenants} tenantScope={tenantScope} /> : null}
         </main>
       </div>
+      {palette ? (
+        <Palette
+          onClose={() => setPalette(false)}
+          onGo={navigate}
+        />
+      ) : null}
     </div>
   );
 }
 
-function FleetView({ me }: { me: Me }) {
-  const [org, setOrg] = useState<Organization | null>(null);
-  const [tenants, setTenants] = useState<Tenant[]>([]);
-  const [instances, setInstances] = useState<Instance[]>([]);
-  const [statuses, setStatuses] = useState<Record<string, InstanceStatus>>({});
-  const [qr, setQr] = useState<PairingQr | null>(null);
-  const [qrInstance, setQrInstance] = useState<Instance | null>(null);
+function FleetView({
+  tenantScope,
+  tenants,
+}: {
+  tenantScope: string;
+  tenants: Tenant[];
+}) {
+  const [overview, setOverview] = useState<FleetOverview | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [pair, setPair] = useState(false);
+  const [qr, setQr] = useState<PairingQr | null>(null);
+  const [qrName, setQrName] = useState("");
 
-  useEffect(() => {
-    Promise.all([api.organization(), api.tenants(), api.instances(), api.fleetStatus()])
-      .then(([organization, tenantRows, instanceRows, statusRows]) => {
-        setOrg(organization);
-        setTenants(tenantRows);
-        setInstances(instanceRows);
-        setStatuses(statusRows);
-      })
-      .catch((err: unknown) =>
-        setError(err instanceof Error ? err.message : "Failed to load fleet"),
-      );
-  }, []);
-
-  const tenantName = useMemo(() => {
-    return Object.fromEntries(tenants.map((tenant) => [tenant.id, tenant.name]));
-  }, [tenants]);
-
-  async function openQr(instance: Instance) {
-    setQrInstance(instance);
+  async function reload() {
     try {
-      setQr(await api.instanceQr(instance.id));
+      setOverview(await api.fleetOverview());
+      setError(null);
     } catch (err) {
-      setQr(null);
-      setQrInstance(null);
-      setError(err instanceof Error ? err.message : "Unable to load pairing code");
+      setError(err instanceof Error ? err.message : "Failed to load fleet");
     }
   }
 
+  useEffect(() => {
+    void reload();
+  }, []);
+
+  const rows = (overview?.instances ?? []).filter(
+    (row) => !tenantScope || row.instance.tenant_id === tenantScope,
+  );
+  const tenantName = Object.fromEntries(tenants.map((tenant) => [tenant.id, tenant.name]));
+
+  async function openQr(id: string, name: string) {
+    setQrName(name);
+    setQr(await api.instanceQr(id));
+  }
+
+  if (!overview && !error) return <Skeleton />;
+
   return (
-    <section className="space-y-6">
-      <Header
-        kicker="Fleet"
-        title={org?.name ?? "Organization"}
-        copy="Live WhatsApp numbers, tenant ownership, and pairing state."
-      />
-      {error ? <Banner>{error}</Banner> : null}
-      <div className="grid gap-4 md:grid-cols-3">
-        <Stat label="Tenants" value={String(tenants.length)} />
-        <Stat label="Numbers" value={String(instances.length)} />
-        <Stat
-          label="Scope"
-          value={me.scope.kind === "overseer" ? "Overseer" : "Tenant"}
-        />
+    <section className="space-y-4">
+      <Hero title="Fleet" copy="Connected WhatsApp numbers, warm-up caps, and pairing." />
+      {error ? <ErrorState message={error} /> : null}
+      {overview ? (
+        <div className="grid gap-3 md:grid-cols-4">
+          <HealthCard
+            label="Health"
+            value={`${overview.connected} connected`}
+            detail={`${overview.reconnecting} reconnecting · ${overview.paused} paused · ${overview.tripped} tripped`}
+          />
+          <HealthCard
+            label="Sent today"
+            value={`${overview.sent_today} / ${overview.warmup_cap_total}`}
+            detail="Warm-up adjusted caps"
+          />
+          <HealthCard
+            label="Open breakers"
+            value={String(overview.open_breakers)}
+            detail="Reset from the row actions"
+          />
+          <HealthCard
+            label="Awaiting approvals"
+            value={String(overview.awaiting_approvals)}
+            detail="Drafts, campaigns, calendar"
+          />
+        </div>
+      ) : null}
+      <div className="flex justify-end">
+        <button
+          className="btn bg-[var(--accent)] px-3 py-1.5 text-sm font-semibold text-[var(--accent-ink)]"
+          onClick={() => setPair(true)}
+        >
+          Pair number
+        </button>
       </div>
-      <div className="grid gap-4 lg:grid-cols-2">
-        {tenants.map((tenant) => (
-          <article
-            key={tenant.id}
-            className="rounded-2xl border border-slate-800 bg-slate-950/50 p-5"
-          >
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <h2 className="text-lg font-semibold text-white">{tenant.name}</h2>
-                <p className="mt-1 font-mono text-xs text-slate-500">{tenant.id}</p>
-              </div>
-              <span className="rounded-full bg-slate-800 px-2.5 py-1 text-xs text-slate-300">
-                {(() => {
-                  const count = instances.filter((item) => item.tenant_id === tenant.id).length;
-                  return `${count} ${count === 1 ? "line" : "lines"}`;
-                })()}
-              </span>
-            </div>
-            <div className="mt-4 space-y-3">
-              {instances
-                .filter((instance) => instance.tenant_id === tenant.id)
-                .map((instance) => {
-                  const state = statuses[instance.id]?.state ?? instance.status;
-                  return (
-                    <div
-                      key={instance.id}
-                      className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-900/60 px-3 py-3"
-                    >
-                      <div>
-                        <p className="text-sm font-medium text-white">{instance.name}</p>
-                        <p className="text-xs text-slate-500">{instance.engine_name}</p>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <StatusBadge state={state} />
-                        <button
-                          onClick={() => openQr(instance)}
-                          className="rounded-lg border border-emerald-500/40 px-2.5 py-1 text-xs text-emerald-300 hover:bg-emerald-400/10"
-                        >
-                          Pair
-                        </button>
-                      </div>
+      {rows.length === 0 ? (
+        <Empty title="No numbers" copy="Pair a WhatsApp number to start the fleet." />
+      ) : (
+        <div className="card overflow-x-auto">
+          <table className="min-w-full text-left text-sm">
+            <thead className="text-xs text-[var(--text-3)]">
+              <tr>
+                <th className="px-3 py-2">Number</th>
+                <th className="px-3 py-2">Tenant</th>
+                <th className="px-3 py-2">Health</th>
+                <th className="px-3 py-2">Warm-up</th>
+                <th className="px-3 py-2">Cap</th>
+                <th className="px-3 py-2">24h</th>
+                <th className="px-3 py-2">Breaker</th>
+                <th className="px-3 py-2">Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row) => (
+                <tr key={row.instance.id} className="border-t border-[var(--line)]">
+                  <td className="px-3 py-2">
+                    <p>{row.instance.name}</p>
+                    <p className="mono text-xs text-[var(--text-3)]">
+                      {row.instance.engine_name} · {row.instance.engine_kind ?? "engine"}
+                    </p>
+                  </td>
+                  <td className="px-3 py-2">{tenantName[row.instance.tenant_id] ?? row.instance.tenant_id}</td>
+                  <td className="px-3 py-2">
+                    <Pill tone={healthTone(row.health)}>{row.health}</Pill>
+                  </td>
+                  <td className="px-3 py-2">
+                    {row.warmup_tier} · day {row.warmup_day}
+                  </td>
+                  <td className="px-3 py-2">
+                    <Progress value={row.sent_today} max={row.effective_cap} />
+                    <p className="text-xs text-[var(--text-3)]">
+                      {row.sent_today}/{row.effective_cap}
+                    </p>
+                  </td>
+                  <td className="px-3 py-2">
+                    <Bars values={row.heartbeat} />
+                  </td>
+                  <td className="px-3 py-2">
+                    <Pill tone={row.circuit_open ? "red" : "zinc"}>
+                      {row.circuit_open ? "open" : "closed"}
+                    </Pill>
+                  </td>
+                  <td className="px-3 py-2">
+                    <div className="flex flex-wrap gap-1">
+                      <Tiny onClick={() => openQr(row.instance.id, row.instance.name)}>QR</Tiny>
+                      {row.paused ? (
+                        <Tiny onClick={() => api.resumeInstance(row.instance.id).then(reload)}>
+                          Resume
+                        </Tiny>
+                      ) : (
+                        <Tiny onClick={() => api.pauseInstance(row.instance.id).then(reload)}>
+                          Pause
+                        </Tiny>
+                      )}
+                      <Tiny onClick={() => api.resetBreaker(row.instance.id).then(reload)}>
+                        Reset
+                      </Tiny>
                     </div>
-                  );
-                })}
-            </div>
-          </article>
-        ))}
-      </div>
-      {qr && qrInstance ? (
-        <Drawer title={`Pair ${qrInstance.name}`} onClose={() => setQr(null)}>
-          <p className="text-sm text-slate-400">
-            Scan this code from WhatsApp → Linked devices. Tenant{" "}
-            {tenantName[qrInstance.tenant_id] ?? qrInstance.tenant_id}.
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {pair ? (
+        <PairModal
+          tenants={tenants}
+          onClose={() => setPair(false)}
+          onCreated={async (instance) => {
+            setPair(false);
+            await reload();
+            await openQr(instance.id, instance.name);
+          }}
+        />
+      ) : null}
+      {qr ? (
+        <Modal title={`Pair ${qrName}`} onClose={() => setQr(null)}>
+          <p className="text-sm text-[var(--text-2)]">
+            Scan from WhatsApp, Linked devices. Engine state: {qr.state}
           </p>
-          <div className="mt-4 rounded-2xl border border-slate-800 bg-slate-950 p-4">
-            {qr.base64 ? (
-              <img
-                alt="WhatsApp pairing QR"
-                src={qr.base64.startsWith("data:") ? qr.base64 : `data:image/png;base64,${qr.base64}`}
-                className="mx-auto h-56 w-56 rounded-xl bg-white p-3"
-              />
-            ) : (
-              <p className="text-center font-mono text-lg tracking-[0.2em] text-emerald-300">
-                {qr.code ?? "QR unavailable"}
-              </p>
-            )}
-            <p className="mt-3 text-center text-xs text-slate-500">
-              Engine state: {qr.state}
-            </p>
-          </div>
-        </Drawer>
+          {qr.base64 ? (
+            <img
+              alt="Pairing QR"
+              className="mx-auto mt-4 h-48 w-48 bg-white p-2"
+              src={qr.base64.startsWith("data:") ? qr.base64 : `data:image/png;base64,${qr.base64}`}
+            />
+          ) : null}
+          <p className="mono mt-4 text-center text-sm">{qr.code ?? "QR unavailable"}</p>
+        </Modal>
       ) : null}
     </section>
   );
 }
 
-function InboxView({ me }: { me: Me }) {
-  const [tenants, setTenants] = useState<Tenant[]>([]);
-  const [tenantId, setTenantId] = useState(
-    me.scope.kind === "tenant" ? me.scope.tenant_id : "",
-  );
+function InboxView({ tenantScope }: { tenantScope: string }) {
   const [instances, setInstances] = useState<Instance[]>([]);
+  const [inbound, setInbound] = useState<InboundMessage[]>([]);
   const [instanceId, setInstanceId] = useState("");
   const [chats, setChats] = useState<Chat[]>([]);
   const [chatId, setChatId] = useState("");
   const [messages, setMessages] = useState<Message[]>([]);
-  const [inbound, setInbound] = useState<InboundMessage[]>([]);
+  const [draft, setDraft] = useState("");
+  const [lock, setLock] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    Promise.all([api.tenants(), api.instances(), api.inbound()])
-      .then(([tenantRows, instanceRows, inboundRows]) => {
-        setTenants(tenantRows);
-        setInstances(instanceRows);
+    Promise.all([api.instances(), api.inbound(tenantScope || undefined)])
+      .then(([instanceRows, inboundRows]) => {
+        const visible = instanceRows.filter(
+          (instance) => !tenantScope || instance.tenant_id === tenantScope,
+        );
+        setInstances(visible);
         setInbound(inboundRows);
-        setTenantId((current) => {
-          if (current) return current;
-          if (me.scope.kind === "tenant") return me.scope.tenant_id;
-          return tenantRows[0]?.id ?? "";
-        });
+        setInstanceId((current) => current || visible[0]?.id || "");
       })
       .catch((err: unknown) =>
         setError(err instanceof Error ? err.message : "Failed to load inbox"),
-      );
-  }, [me.scope]);
-
-  const visibleInstances = instances.filter(
-    (instance) => !tenantId || instance.tenant_id === tenantId,
-  );
-
-  useEffect(() => {
-    if (!instanceId && visibleInstances[0]) setInstanceId(visibleInstances[0].id);
-  }, [instanceId, visibleInstances]);
+      )
+      .finally(() => setLoading(false));
+  }, [tenantScope]);
 
   useEffect(() => {
     if (!instanceId) return;
     api
       .chats(instanceId)
       .then((rows) => {
-        const inboundChats = inbound
+        const extra = inbound
           .filter((item) => item.instance_id === instanceId)
           .map((item) => ({
             remote_jid: item.chat_id,
@@ -353,10 +620,8 @@ function InboxView({ me }: { me: Me }) {
             unread_count: null,
           }));
         const merged = [...rows];
-        for (const chat of inboundChats) {
-          if (!merged.some((item) => item.remote_jid === chat.remote_jid)) {
-            merged.push(chat);
-          }
+        for (const chat of extra) {
+          if (!merged.some((item) => item.remote_jid === chat.remote_jid)) merged.push(chat);
         }
         setChats(merged);
         setChatId((current) => current || merged[0]?.remote_jid || "");
@@ -368,12 +633,15 @@ function InboxView({ me }: { me: Me }) {
 
   useEffect(() => {
     if (!instanceId || !chatId) return;
+    api.messages(instanceId, chatId).then(setMessages).catch(() => setMessages([]));
     api
-      .messages(instanceId, chatId)
-      .then(setMessages)
-      .catch((err: unknown) =>
-        setError(err instanceof Error ? err.message : "Failed to load messages"),
-      );
+      .recipientState(instanceId, chatId)
+      .then((state) => {
+        if (state.opted_out) setLock("Contact opted out. Replies are locked.");
+        else if (state.in_cooldown) setLock("Contact is in cooldown. Replies are locked.");
+        else setLock(null);
+      })
+      .catch(() => setLock(null));
   }, [chatId, instanceId]);
 
   const thread = [
@@ -381,7 +649,6 @@ function InboxView({ me }: { me: Me }) {
       id: message.id,
       fromMe: message.from_me,
       text: message.text ?? "",
-      meta: message.chat_id,
     })),
     ...inbound
       .filter((item) => item.instance_id === instanceId && item.chat_id === chatId)
@@ -389,196 +656,139 @@ function InboxView({ me }: { me: Me }) {
         id: item.provider_message_id,
         fromMe: item.from_me,
         text: item.text ?? "",
-        meta: item.push_name ?? item.chat_id,
       })),
   ];
 
+  async function send(event: FormEvent) {
+    event.preventDefault();
+    if (!draft.trim() || lock || !chatId) return;
+    try {
+      await api.stageSend(instanceId, chatId, draft.trim());
+      setDraft("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to stage reply");
+    }
+  }
+
+  if (loading) return <Skeleton />;
+
   return (
-    <section className="space-y-6">
-      <Header
-        kicker="Inbox"
-        title="Unified tenant inbox"
-        copy="Switch tenants, inspect chats, and read persisted inbound webhook messages."
-      />
-      {error ? <Banner>{error}</Banner> : null}
-      <div className="flex flex-wrap gap-3">
-        <Select
-          label="Tenant"
-          value={tenantId}
-          onChange={setTenantId}
-          options={tenants.map((tenant) => ({ value: tenant.id, label: tenant.name }))}
-          disabled={me.scope.kind === "tenant"}
-        />
-        <Select
-          label="Number"
-          value={instanceId}
-          onChange={setInstanceId}
-          options={visibleInstances.map((instance) => ({
-            value: instance.id,
-            label: instance.name,
-          }))}
-        />
-      </div>
-      <div className="grid min-h-[520px] overflow-hidden rounded-2xl border border-slate-800 lg:grid-cols-[280px_1fr]">
-        <div className="border-b border-slate-800 lg:border-r lg:border-b-0">
+    <section className="space-y-4">
+      <Hero title="Inbox" copy="Shared threads across connected numbers. Replies are draft-gated." />
+      {error ? <ErrorState message={error} /> : null}
+      <select
+        value={instanceId}
+        onChange={(event) => setInstanceId(event.target.value)}
+        className="input border border-[var(--line)] bg-[var(--surface)] px-2 py-1.5 text-sm"
+      >
+        {instances.map((instance) => (
+          <option key={instance.id} value={instance.id}>
+            {instance.name}
+          </option>
+        ))}
+      </select>
+      <div className="card grid min-h-[520px] overflow-hidden lg:grid-cols-[240px_1fr_220px]">
+        <div className="border-r border-[var(--line)]">
           {chats.length === 0 ? (
-            <p className="p-4 text-sm text-slate-500">No chats on this number yet.</p>
+            <p className="p-3 text-sm text-[var(--text-3)]">No threads on this number.</p>
           ) : (
             chats.map((chat) => (
               <button
                 key={chat.remote_jid}
                 onClick={() => setChatId(chat.remote_jid)}
-                className={`block w-full border-b border-slate-800 px-4 py-3 text-left ${
-                  chatId === chat.remote_jid ? "bg-emerald-400/10" : "hover:bg-slate-900"
+                className={`block w-full border-b border-[var(--line)] px-3 py-2 text-left ${
+                  chatId === chat.remote_jid ? "bg-[var(--elevated)]" : "hover:bg-[var(--hover)]"
                 }`}
               >
-                <p className="text-sm font-medium text-white">
-                  {chat.name ?? chat.remote_jid}
-                </p>
-                <p className="text-xs text-slate-500">{chat.remote_jid}</p>
+                <p className="text-sm">{chat.name ?? chat.remote_jid}</p>
+                <p className="mono text-xs text-[var(--text-3)]">{chat.remote_jid}</p>
               </button>
             ))
           )}
         </div>
-        <div className="flex flex-col bg-slate-950/40">
-          <div className="border-b border-slate-800 px-4 py-3 text-sm text-slate-300">
-            {chatId || "Select a chat"}
+        <div className="flex flex-col">
+          <div className="border-b border-[var(--line)] px-3 py-2 text-sm">
+            {chatId || "Select a thread"}
           </div>
-          <div className="flex-1 space-y-3 overflow-y-auto p-4">
+          <div className="flex-1 space-y-2 overflow-y-auto p-3">
             {thread.map((item) => (
               <div
                 key={item.id}
-                className={`max-w-[80%] rounded-2xl px-3 py-2 text-sm ${
+                className={`max-w-[80%] rounded-[10px] px-3 py-2 text-sm ${
                   item.fromMe
-                    ? "ml-auto bg-emerald-400 text-slate-950"
-                    : "bg-slate-800 text-slate-100"
+                    ? "ml-auto bg-[#065f46] text-white"
+                    : "bg-[var(--elevated)]"
                 }`}
               >
-                <p>{item.text || "(no text)"}</p>
-                <p className={`mt-1 text-[11px] ${item.fromMe ? "text-slate-800" : "text-slate-400"}`}>
-                  {item.meta}
-                </p>
+                {item.text || "(no text)"}
               </div>
             ))}
           </div>
-        </div>
-      </div>
-    </section>
-  );
-}
-
-function OutreachView() {
-  const [campaigns, setCampaigns] = useState<Campaign[]>([]);
-  const [slots, setSlots] = useState<CalendarSlot[]>([]);
-  const [mode, setMode] = useState<"week" | "month">("week");
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    Promise.all([api.campaigns(), api.calendar()])
-      .then(([campaignRows, slotRows]) => {
-        setCampaigns(campaignRows);
-        setSlots(slotRows);
-      })
-      .catch((err: unknown) =>
-        setError(err instanceof Error ? err.message : "Failed to load outreach"),
-      );
-  }, []);
-
-  const days = mode === "week" ? 7 : 30;
-  const today = new Date();
-  const cells = Array.from({ length: days }, (_, index) => {
-    const date = new Date(today);
-    date.setDate(today.getDate() + index);
-    const key = date.toISOString().slice(0, 10);
-    const items = slots.filter((slot) =>
-      (slot.scheduled_at ?? slot.scheduled_for)?.startsWith(key),
-    );
-    return { key, label: date.toLocaleDateString(undefined, { weekday: "short", day: "numeric" }), items };
-  });
-
-  return (
-    <section className="space-y-6">
-      <Header
-        kicker="Outreach"
-        title="Campaigns and content calendar"
-        copy="Live campaign pipeline and scheduled calendar slots from this control plane."
-      />
-      {error ? <Banner>{error}</Banner> : null}
-      {campaigns.length === 0 && !error ? (
-        <p className="text-sm text-slate-500">No campaigns yet.</p>
-      ) : (
-        <div className="grid gap-3 md:grid-cols-3">
-          {["draft", "approved", "scheduled", "sending", "paused", "completed"].map((status) => (
-            <article key={status} className="rounded-2xl border border-slate-800 bg-slate-950/50 p-4">
-              <p className="text-xs tracking-[0.2em] text-slate-500 uppercase">{status}</p>
-              <ul className="mt-3 space-y-2">
-                {campaigns
-                  .filter((campaign) => campaign.status === status)
-                  .map((campaign) => (
-                    <li key={campaign.id} className="text-sm text-white">
-                      {campaign.name}
-                    </li>
-                  ))}
-              </ul>
-            </article>
-          ))}
-        </div>
-      )}
-      <div className="flex items-center justify-between">
-        <h2 className="text-lg font-semibold text-white">Calendar</h2>
-        <div className="flex gap-2">
-          {(["week", "month"] as const).map((value) => (
+          {lock ? (
+            <p className="border-t border-[var(--line)] px-3 py-2 text-sm text-[var(--amber)]">
+              {lock}
+            </p>
+          ) : null}
+          <form onSubmit={send} className="flex gap-2 border-t border-[var(--line)] p-3">
+            <input
+              value={draft}
+              disabled={!!lock || !chatId}
+              onChange={(event) => setDraft(event.target.value)}
+              className="input flex-1 border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-sm"
+              placeholder="Stage a reply"
+            />
             <button
-              key={value}
-              onClick={() => setMode(value)}
-              className={`rounded-lg px-3 py-1.5 text-xs ${
-                mode === value ? "bg-emerald-400 text-slate-950" : "border border-slate-700 text-slate-300"
-              }`}
+              disabled={!!lock || !chatId}
+              className="btn bg-[var(--accent)] px-3 py-2 text-sm font-semibold text-[var(--accent-ink)] disabled:opacity-40"
             >
-              {value}
+              Stage
             </button>
-          ))}
+          </form>
         </div>
+        <aside className="border-l border-[var(--line)] p-3 text-sm">
+          <p className="text-xs text-[var(--text-3)]">Contact</p>
+          <p className="mono mt-1 text-xs">{chatId || "—"}</p>
+          <p className="mt-3 text-xs text-[var(--text-3)]">Instance</p>
+          <p className="mt-1">{instances.find((item) => item.id === instanceId)?.name ?? "—"}</p>
+        </aside>
       </div>
-      {slots.length === 0 && campaigns.length === 0 ? (
-        <p className="text-sm text-slate-500">No calendar slots planned yet.</p>
-      ) : (
-        <div className={`grid gap-2 ${mode === "week" ? "md:grid-cols-7" : "md:grid-cols-5"}`}>
-          {cells.map((cell) => (
-            <div key={cell.key} className="min-h-28 rounded-xl border border-slate-800 bg-slate-950/40 p-2">
-              <p className="text-xs text-slate-500">{cell.label}</p>
-              {cell.items.map((item) => (
-                <p key={item.id} className="mt-2 rounded-md bg-emerald-400/10 px-2 py-1 text-xs text-emerald-200">
-                  {item.title}
-                </p>
-              ))}
-            </div>
-          ))}
-        </div>
-      )}
     </section>
   );
 }
 
 function ApprovalsView() {
   const [items, setItems] = useState<Approval[]>([]);
+  const [selected, setSelected] = useState<string>("");
+  const [detail, setDetail] = useState<ApprovalDetail | null>(null);
+  const [note, setNote] = useState("");
   const [error, setError] = useState<string | null>(null);
 
   async function reload() {
-    try {
-      setItems(await api.approvals());
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load approvals");
-    }
+    const rows = await api.approvals();
+    setItems(rows);
+    setSelected((current) => current || rows[0]?.id || "");
   }
 
   useEffect(() => {
-    void reload();
+    reload().catch((err: unknown) =>
+      setError(err instanceof Error ? err.message : "Failed to load approvals"),
+    );
   }, []);
 
-  async function decide(id: string, decision: "approve" | "reject") {
+  useEffect(() => {
+    if (!selected) {
+      setDetail(null);
+      return;
+    }
+    api.approval(selected).then(setDetail).catch(() => setDetail(null));
+  }, [selected]);
+
+  async function decide(kind: "approve" | "reject" | "edit") {
+    if (!selected) return;
     try {
-      await api.decideApproval(id, decision);
+      if (kind === "edit") await api.requestEdit(selected, note || "Needs edit");
+      else await api.decideApproval(selected, kind);
+      setNote("");
       await reload();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Decision failed");
@@ -586,173 +796,1340 @@ function ApprovalsView() {
   }
 
   return (
-    <section className="space-y-6">
-      <Header
-        kicker="Approvals"
-        title="Staged agent sends"
-        copy="Review outbound drafts before they leave the fleet."
-      />
-      {error ? <Banner>{error}</Banner> : null}
+    <section className="space-y-4">
+      <Hero title="Approvals" copy="Inspect staged sends, campaigns, and calendar drafts." />
+      {error ? <ErrorState message={error} /> : null}
       {items.length === 0 ? (
-        <p className="text-sm text-slate-500">No staged sends waiting for review.</p>
+        <Empty title="Queue is empty" copy="No drafts are waiting for review." />
       ) : (
-        <div className="space-y-3">
-          {items.map((item) => (
-            <article
-              key={item.id}
-              className="flex flex-col gap-3 rounded-2xl border border-slate-800 bg-slate-950/50 p-4 sm:flex-row sm:items-center sm:justify-between"
-            >
-              <div>
-                <p className="text-sm font-medium text-white">{item.preview ?? item.id}</p>
-                <p className="text-xs text-slate-500">
-                  {item.kind ?? "send"} · {item.status}
+        <div className="grid gap-3 lg:grid-cols-[280px_1fr]">
+          <div className="card">
+            {items.map((item) => (
+              <button
+                key={item.id}
+                onClick={() => setSelected(item.id)}
+                className={`block w-full border-b border-[var(--line)] px-3 py-2 text-left ${
+                  selected === item.id ? "bg-[var(--elevated)]" : ""
+                }`}
+              >
+                <p className="text-sm">{item.preview ?? item.id}</p>
+                <p className="text-xs text-[var(--text-3)]">
+                  {item.kind} · {item.status}
                 </p>
-              </div>
-              <div className="flex gap-2">
-                <button
-                  onClick={() => decide(item.id, "reject")}
-                  className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-200"
-                >
-                  Reject
-                </button>
-                <button
-                  onClick={() => decide(item.id, "approve")}
-                  className="rounded-lg bg-emerald-400 px-3 py-1.5 text-xs font-semibold text-slate-950"
-                >
-                  Approve
-                </button>
-              </div>
-            </article>
-          ))}
+              </button>
+            ))}
+          </div>
+          <div className="card space-y-3 p-4">
+            {detail ? (
+              <>
+                <div className="max-w-sm rounded-[10px] bg-[#065f46] px-3 py-2 text-sm text-white">
+                  {detail.body ?? detail.preview}
+                </div>
+                {detail.spintax_preview ? (
+                  <p className="text-sm text-[var(--text-2)]">{detail.spintax_preview}</p>
+                ) : null}
+                {detail.variants?.length ? (
+                  <ul className="text-xs text-[var(--text-3)]">
+                    {detail.variants.map((variant) => (
+                      <li key={variant}>{variant}</li>
+                    ))}
+                  </ul>
+                ) : null}
+                <p className="text-xs text-[var(--text-3)]">
+                  Warm-up day {detail.warmup_day ?? "—"} · cap {detail.warmup_cap ?? "—"}
+                </p>
+                {detail.risk ? (
+                  <div className="grid gap-2 md:grid-cols-2">
+                    <Meter label="Similarity" value={detail.risk.content_similarity} max={0.85} />
+                    <Meter label="Hourly velocity" value={detail.risk.hourly_velocity} max={20} />
+                    <Meter label="Cadence CV" value={detail.risk.cadence_cv ?? 0} max={0.08} />
+                    <Meter label="One-way ratio" value={detail.risk.one_way_ratio} max={1} />
+                    <p className="text-xs">Quiet hours: {detail.risk.quiet_hours ? "yes" : "no"}</p>
+                    <p className="text-xs">Cooldown: {detail.risk.cooldown ? "yes" : "no"}</p>
+                  </div>
+                ) : null}
+                <input
+                  value={note}
+                  onChange={(event) => setNote(event.target.value)}
+                  className="input w-full border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-sm"
+                  placeholder="Edit note"
+                />
+                <div className="flex gap-2">
+                  <button
+                    className="btn bg-[var(--accent)] px-3 py-1.5 text-sm font-semibold text-[var(--accent-ink)]"
+                    onClick={() => decide("approve")}
+                  >
+                    Approve
+                  </button>
+                  <button
+                    className="btn border border-[var(--line)] px-3 py-1.5 text-sm"
+                    onClick={() => decide("edit")}
+                  >
+                    Request edit
+                  </button>
+                  <button
+                    className="btn border border-[var(--red)] px-3 py-1.5 text-sm text-[var(--red)]"
+                    onClick={() => decide("reject")}
+                  >
+                    Reject
+                  </button>
+                </div>
+              </>
+            ) : (
+              <p className="text-sm text-[var(--text-3)]">Select an item.</p>
+            )}
+          </div>
         </div>
       )}
     </section>
   );
 }
 
-function AuditView({ me }: { me: Me }) {
-  const [logs, setLogs] = useState<AuditLog[]>([]);
-  const [tenants, setTenants] = useState<Tenant[]>([]);
-  const [action, setAction] = useState("");
-  const [tenantId, setTenantId] = useState("");
+function CampaignsView({ tenantScope }: { tenantScope: string }) {
+  const [campaigns, setCampaigns] = useState<Campaign[]>([]);
+  const [instances, setInstances] = useState<Instance[]>([]);
+  const [name, setName] = useState("");
+  const [instanceId, setInstanceId] = useState("");
+  const [recipients, setRecipients] = useState("");
+  const [spintax, setSpintax] = useState("Hello {there|friend}");
+  const [selected, setSelected] = useState<string>("");
+  const [detail, setDetail] = useState<CampaignDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    Promise.all([api.auditLogs(), api.tenants()])
-      .then(([rows, tenantRows]) => {
-        setLogs(rows);
-        setTenants(tenantRows);
-      })
-      .catch((err: unknown) =>
-        setError(err instanceof Error ? err.message : "Failed to load audit logs"),
-      );
-  }, []);
+  async function reload() {
+    const [campaignRows, instanceRows] = await Promise.all([api.campaigns(), api.instances()]);
+    const visible = campaignRows.filter(
+      (campaign) => !tenantScope || campaign.tenant_id === tenantScope,
+    );
+    setCampaigns(visible);
+    setInstances(instanceRows);
+    setInstanceId((current) => current || instanceRows[0]?.id || "");
+    setSelected((current) => current || visible[0]?.id || "");
+  }
 
-  const actions = Array.from(new Set(logs.map((log) => log.action)));
-  const filtered = logs.filter((log) => {
-    if (action && log.action !== action) return false;
-    if (tenantId && log.tenant_id !== tenantId) return false;
-    return true;
+  useEffect(() => {
+    reload().catch((err: unknown) =>
+      setError(err instanceof Error ? err.message : "Failed to load campaigns"),
+    );
+  }, [tenantScope]);
+
+  useEffect(() => {
+    if (!selected) {
+      setDetail(null);
+      return;
+    }
+    api.campaign(selected).then(setDetail).catch(() => setDetail(null));
+  }, [selected]);
+
+  async function create(event: FormEvent) {
+    event.preventDefault();
+    try {
+      const created = await api.createCampaign({
+        tenant_id: tenantScope || undefined,
+        instance_id: instanceId,
+        name,
+      });
+      const list = recipients
+        .split(/[\n,]/)
+        .map((item) => item.trim())
+        .filter(Boolean);
+      if (list.length) await api.addCampaignRecipients(created.id, list);
+      if (spintax.trim()) {
+        await api.draftCampaignSequence(created.id, [{ body: spintax.trim(), delay_secs: 0 }]);
+      }
+      setName("");
+      setRecipients("");
+      setSelected(created.id);
+      await reload();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to create campaign");
+    }
+  }
+
+  const instanceName = Object.fromEntries(instances.map((instance) => [instance.id, instance.name]));
+  const preview = expandSpintax(detail?.steps[0]?.body ?? spintax);
+
+  return (
+    <section className="space-y-4">
+      <Hero title="Campaigns" copy="Draft, approve, schedule, and pace outbound sequences." />
+      {error ? <ErrorState message={error} /> : null}
+      <form onSubmit={create} className="card space-y-2 p-3">
+        <div className="flex flex-wrap gap-2">
+          <input
+            value={name}
+            onChange={(event) => setName(event.target.value)}
+            className="input border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-sm"
+            placeholder="Campaign name"
+          />
+          <select
+            value={instanceId}
+            onChange={(event) => setInstanceId(event.target.value)}
+            className="input border border-[var(--line)] bg-[var(--surface)] px-2 py-2 text-sm"
+          >
+            {instances.map((instance) => (
+              <option key={instance.id} value={instance.id}>
+                {instance.name}
+              </option>
+            ))}
+          </select>
+          <button className="btn bg-[var(--accent)] px-3 py-2 text-sm font-semibold text-[var(--accent-ink)]">
+            Create
+          </button>
+        </div>
+        <textarea
+          value={recipients}
+          onChange={(event) => setRecipients(event.target.value)}
+          className="input min-h-16 w-full border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-sm"
+          placeholder="Recipients, one JID per line"
+        />
+        <input
+          value={spintax}
+          onChange={(event) => setSpintax(event.target.value)}
+          className="input w-full border border-[var(--line)] bg-[var(--bg)] px-3 py-2 font-mono text-sm"
+          placeholder="Spintax body"
+        />
+      </form>
+      <BurstChart />
+      {campaigns.length === 0 ? (
+        <Empty title="No campaigns" copy="Create a draft campaign for a connected number." />
+      ) : (
+        <div className="grid gap-3 lg:grid-cols-[1fr_320px]">
+          <div className="card overflow-x-auto">
+            <table className="min-w-full text-left text-sm">
+              <thead className="text-xs text-[var(--text-3)]">
+                <tr>
+                  <th className="px-3 py-2">Name</th>
+                  <th className="px-3 py-2">Instance</th>
+                  <th className="px-3 py-2">State</th>
+                  <th className="px-3 py-2">Progress</th>
+                  <th className="px-3 py-2">Reply</th>
+                  <th className="px-3 py-2">Opt-out</th>
+                  <th className="px-3 py-2">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {campaigns.map((campaign) => (
+                  <tr
+                    key={campaign.id}
+                    className={`cursor-pointer border-t border-[var(--line)] ${
+                      selected === campaign.id ? "bg-[var(--elevated)]" : ""
+                    }`}
+                    onClick={() => setSelected(campaign.id)}
+                  >
+                    <td className="px-3 py-2">{campaign.name}</td>
+                    <td className="px-3 py-2">{instanceName[campaign.instance_id] ?? campaign.instance_id}</td>
+                    <td className="px-3 py-2">
+                      <Pill tone={campaignTone(campaign.status)}>{campaign.status}</Pill>
+                    </td>
+                    <td className="px-3 py-2">
+                      <Progress value={campaignProgress(campaign.status)} max={100} />
+                    </td>
+                    <td className="px-3 py-2 text-[var(--text-3)]">—</td>
+                    <td className="px-3 py-2 text-[var(--text-3)]">—</td>
+                    <td className="px-3 py-2">
+                      <div className="flex flex-wrap gap-1">
+                        <Tiny onClick={() => api.campaignAction(campaign.id, "submit").then(reload)}>
+                          Submit
+                        </Tiny>
+                        <Tiny onClick={() => api.campaignAction(campaign.id, "approve").then(reload)}>
+                          Approve
+                        </Tiny>
+                        <Tiny
+                          onClick={() =>
+                            api
+                              .campaignAction(campaign.id, "schedule", {
+                                scheduled_at: new Date().toISOString(),
+                              })
+                              .then(reload)
+                          }
+                        >
+                          Schedule
+                        </Tiny>
+                        <Tiny onClick={() => api.campaignAction(campaign.id, "pause").then(reload)}>
+                          Pause
+                        </Tiny>
+                        <Tiny onClick={() => api.campaignAction(campaign.id, "resume").then(reload)}>
+                          Resume
+                        </Tiny>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <aside className="card space-y-3 p-3">
+            <p className="text-sm font-medium">{detail?.name ?? "Select a campaign"}</p>
+            <p className="text-xs text-[var(--text-3)]">
+              {detail ? `${detail.recipients.length} recipients · ${detail.steps.length} steps` : ""}
+            </p>
+            <div className="max-w-sm rounded-[10px] bg-[#065f46] px-3 py-2 text-sm text-white">
+              {preview[0] ?? "No sequence yet."}
+            </div>
+            {preview.slice(1).map((variant) => (
+              <p key={variant} className="text-xs text-[var(--text-2)]">
+                {variant}
+              </p>
+            ))}
+            <p className="mono text-xs text-[var(--text-3)]">{detail?.steps[0]?.body ?? spintax}</p>
+          </aside>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function CalendarView({ tenantScope }: { tenantScope: string }) {
+  const [slots, setSlots] = useState<CalendarSlot[]>([]);
+  const [mode, setMode] = useState<"week" | "month">("week");
+  const [selected, setSelected] = useState<CalendarSlot | null>(null);
+  const [creating, setCreating] = useState(false);
+  const [instances, setInstances] = useState<Instance[]>([]);
+  const [error, setError] = useState<string | null>(null);
+
+  async function reload() {
+    const [slotRows, instanceRows] = await Promise.all([api.calendar(), api.instances()]);
+    setSlots(slotRows.filter((slot) => !tenantScope || slot.tenant_id === tenantScope));
+    setInstances(instanceRows);
+  }
+
+  useEffect(() => {
+    reload().catch((err: unknown) =>
+      setError(err instanceof Error ? err.message : "Failed to load calendar"),
+    );
+  }, [tenantScope]);
+
+  const days = mode === "week" ? 7 : 30;
+  const today = new Date();
+  const cells = Array.from({ length: days }, (_, index) => {
+    const date = new Date(today);
+    date.setDate(today.getDate() + index);
+    const key = date.toISOString().slice(0, 10);
+    return {
+      key,
+      label: date.toLocaleDateString(undefined, { weekday: "short", day: "numeric" }),
+      items: slots.filter((slot) => slot.scheduled_at.startsWith(key)),
+    };
   });
 
   return (
-    <section className="space-y-6">
-      <Header
-        kicker="Audit"
-        title="Append-only trail"
-        copy="Filter mutating control-plane actions by tenant and action."
-      />
-      {error ? <Banner>{error}</Banner> : null}
-      <div className="flex flex-wrap gap-3">
-        <Select
-          label="Action"
-          value={action}
-          onChange={setAction}
-          options={[{ value: "", label: "All actions" }, ...actions.map((item) => ({ value: item, label: item }))]}
-        />
-        <Select
-          label="Tenant"
-          value={tenantId}
-          onChange={setTenantId}
-          disabled={me.scope.kind === "tenant"}
-          options={[
-            { value: "", label: "All tenants" },
-            ...tenants.map((tenant) => ({ value: tenant.id, label: tenant.name })),
-          ]}
-        />
+    <section className="space-y-4">
+      <Hero title="Calendar" copy="Week and month slots across WhatsApp numbers." />
+      {error ? <ErrorState message={error} /> : null}
+      <div className="flex gap-2">
+        {(["week", "month"] as const).map((value) => (
+          <button
+            key={value}
+            onClick={() => setMode(value)}
+            className={`btn px-3 py-1.5 text-xs ${
+              mode === value
+                ? "bg-[var(--accent)] text-[var(--accent-ink)]"
+                : "border border-[var(--line)]"
+            }`}
+          >
+            {value}
+          </button>
+        ))}
+        <button
+          className="btn bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-[var(--accent-ink)]"
+          onClick={() => setCreating(true)}
+        >
+          New slot
+        </button>
       </div>
-      <div className="overflow-x-auto rounded-2xl border border-slate-800">
+      <div className={`grid gap-2 ${mode === "week" ? "md:grid-cols-7" : "md:grid-cols-5"}`}>
+        {cells.map((cell) => (
+          <div key={cell.key} className="card min-h-28 p-2">
+            <p className="text-xs text-[var(--text-3)]">{cell.label}</p>
+            {cell.items.map((item) => (
+              <button
+                key={item.id}
+                onClick={() => setSelected(item)}
+                className="mt-2 block w-full rounded-[6px] px-2 py-1 text-left text-xs"
+                style={{ background: slotColor(item.status) }}
+              >
+                {item.title}
+              </button>
+            ))}
+          </div>
+        ))}
+      </div>
+      {selected ? (
+        <Drawer title={selected.title} onClose={() => setSelected(null)}>
+          <p className="text-sm text-[var(--text-2)]">Status: {selected.status}</p>
+          <p className="mono mt-2 text-xs">{selected.recipient}</p>
+          <p className="mt-2 text-sm">{selected.body ?? "No body yet."}</p>
+          <div className="mt-4 flex flex-wrap gap-2">
+            <Tiny
+              onClick={() =>
+                api.draftSlot(selected.id, selected.body || selected.title).then(reload)
+              }
+            >
+              Draft
+            </Tiny>
+            <Tiny onClick={() => api.approveSlot(selected.id).then(reload)}>Approve</Tiny>
+            <Tiny
+              onClick={() =>
+                api
+                  .rescheduleSlot(selected.id, new Date(Date.now() + 86400000).toISOString())
+                  .then(reload)
+              }
+            >
+              Reschedule +1d
+            </Tiny>
+          </div>
+          <p className="mt-3 text-xs text-[var(--text-3)]">
+            {instances.find((item) => item.id === selected.instance_id)?.name}
+          </p>
+        </Drawer>
+      ) : null}
+      {creating ? (
+        <SlotCreateDrawer
+          instances={instances}
+          tenantScope={tenantScope}
+          onClose={() => setCreating(false)}
+          onCreated={async () => {
+            setCreating(false);
+            await reload();
+          }}
+        />
+      ) : null}
+    </section>
+  );
+}
+
+function SafetyView({ tenantScope }: { tenantScope: string }) {
+  const [overview, setOverview] = useState<FleetOverview | null>(null);
+  const [limits, setLimits] = useState<Record<string, RateLimit>>({});
+  const [alerts, setAlerts] = useState<AuditLog[]>([]);
+  const [kill, setKill] = useState(false);
+  const [confirm, setConfirm] = useState("");
+  const [error, setError] = useState<string | null>(null);
+
+  async function reload() {
+    const next = await api.fleetOverview();
+    setOverview(next);
+    const entries = await Promise.all(
+      next.instances.map(async (row) => [row.instance.id, await api.rateLimits(row.instance.id)] as const),
+    );
+    setLimits(Object.fromEntries(entries));
+    const logs = await api.auditLogs();
+    setAlerts(
+      logs.filter((log) =>
+        /breaker|pause|kill_switch|quiet|opt.?out|circuit/i.test(log.action),
+      ),
+    );
+  }
+
+  useEffect(() => {
+    reload().catch((err: unknown) =>
+      setError(err instanceof Error ? err.message : "Failed to load safety"),
+    );
+  }, []);
+
+  const rows = (overview?.instances ?? []).filter(
+    (row) => !tenantScope || row.instance.tenant_id === tenantScope,
+  );
+
+  return (
+    <section className="space-y-4">
+      <Hero title="Safety" copy="Warm-up, quiet hours, one-way ratio, and the emergency kill-switch." />
+      {error ? <ErrorState message={error} /> : null}
+      {overview ? (
+        <div className="grid gap-3 md:grid-cols-4">
+          <HealthCard label="Paused" value={String(overview.paused)} detail="Operator or breaker" />
+          <HealthCard label="Tripped" value={String(overview.tripped)} detail="Circuit open" />
+          <HealthCard
+            label="Sent today"
+            value={String(overview.sent_today)}
+            detail={`Cap ${overview.warmup_cap_total}`}
+          />
+          <HealthCard label="Open breakers" value={String(overview.open_breakers)} detail="Need reset" />
+        </div>
+      ) : (
+        <Skeleton />
+      )}
+      <WarmupCurve />
+      <div className="space-y-3">
+        {rows.map((row) => {
+          const limit = limits[row.instance.id];
+          return (
+            <article key={row.instance.id} className="card p-3">
+              <div className="flex items-center justify-between">
+                <p className="text-sm font-medium">{row.instance.name}</p>
+                <button
+                  className="switch h-5 w-9 border border-[var(--line)]"
+                  style={{ background: row.paused ? "var(--red)" : "var(--elevated)" }}
+                  onClick={() =>
+                    (row.paused
+                      ? api.resumeInstance(row.instance.id)
+                      : api.pauseInstance(row.instance.id)
+                    ).then(reload)
+                  }
+                />
+              </div>
+              <Progress
+                value={row.unreplied_outbound}
+                max={row.max_unreplied_outbound || 1}
+              />
+              <p className="mt-1 text-xs text-[var(--text-3)]">
+                One-way {row.unreplied_outbound}/{row.max_unreplied_outbound}
+              </p>
+              {limit ? (
+                <QuietEditor
+                  limit={limit}
+                  onSave={(body) => api.patchRateLimits(row.instance.id, body).then(reload)}
+                />
+              ) : null}
+            </article>
+          );
+        })}
+      </div>
+      <div className="card p-3">
+        <p className="text-sm font-medium">Pattern and breaker alerts</p>
+        {alerts.length === 0 ? (
+          <p className="mt-2 text-sm text-[var(--text-3)]">No safety events in the current log window.</p>
+        ) : (
+          alerts.slice(0, 12).map((log) => (
+            <p key={log.id} className="mt-2 text-xs">
+              <span className="mono text-[var(--text-2)]">{log.action}</span>
+              <span className="ml-2 text-[var(--text-3)]">
+                {new Date(log.created_at).toLocaleString()}
+              </span>
+            </p>
+          ))
+        )}
+      </div>
+      <button
+        className="btn bg-[var(--red)] px-3 py-2 text-sm font-semibold text-white"
+        onClick={() => setKill(true)}
+      >
+        Emergency kill-switch
+      </button>
+      {kill ? (
+        <Modal title="Confirm kill-switch" onClose={() => setKill(false)}>
+          <p className="text-sm text-[var(--text-2)]">Type STOP to pause every number in scope.</p>
+          <input
+            value={confirm}
+            onChange={(event) => setConfirm(event.target.value)}
+            className="input mt-3 w-full border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-sm"
+          />
+          <button
+            disabled={confirm !== "STOP"}
+            className="btn mt-3 bg-[var(--red)] px-3 py-2 text-sm text-white disabled:opacity-40"
+            onClick={() =>
+              api.killSwitch(true).then(() => {
+                setKill(false);
+                setConfirm("");
+                return reload();
+              })
+            }
+          >
+            Pause fleet
+          </button>
+        </Modal>
+      ) : null}
+    </section>
+  );
+}
+
+function AccessView({ me, tenants }: { me: Me; tenants: Tenant[] }) {
+  const [tokens, setTokens] = useState<TokenMeta[]>([]);
+  const [subs, setSubs] = useState<WebhookSub[]>([]);
+  const [deliveries, setDeliveries] = useState<WebhookDelivery[]>([]);
+  const [instances, setInstances] = useState<Instance[]>([]);
+  const [webhookSecret, setWebhookSecret] = useState<string | null>(null);
+  const [create, setCreate] = useState(false);
+  const [tab, setTab] = useState<"json" | "curl" | "worker">("json");
+  const [error, setError] = useState<string | null>(null);
+
+  async function reload() {
+    const [tokenRows, subRows, deliveryRows, instanceRows] = await Promise.all([
+      api.tokens(),
+      api.subscriptions(),
+      api.deliveries(),
+      api.instances(),
+    ]);
+    setTokens(tokenRows);
+    setSubs(subRows);
+    setDeliveries(deliveryRows);
+    setInstances(instanceRows);
+  }
+
+  useEffect(() => {
+    reload().catch((err: unknown) =>
+      setError(err instanceof Error ? err.message : "Failed to load access"),
+    );
+  }, []);
+
+  const snippet =
+    tab === "json"
+      ? `{\n  "mcpServers": {\n    "evolution": {\n      "url": "${window.location.origin}/mcp"\n    }\n  }\n}`
+      : tab === "worker"
+        ? `{\n  "name": "evolution-mcp-worker",\n  "vars": { "ORIGIN": "${window.location.origin}" }\n}`
+        : `curl -X POST ${window.location.origin}/mcp \\\n  -H "Authorization: Bearer evr_..." \\\n  -H "Content-Type: application/json"`;
+
+  return (
+    <section className="space-y-4">
+      <Hero title="Access" copy="Scoped tokens, MCP connect snippets, and webhook rotation." />
+      {error ? <ErrorState message={error} /> : null}
+      <div className="flex justify-end">
+        <button
+          className="btn bg-[var(--accent)] px-3 py-1.5 text-sm font-semibold text-[var(--accent-ink)]"
+          onClick={() => setCreate(true)}
+        >
+          Create token
+        </button>
+      </div>
+      <div className="card overflow-x-auto">
         <table className="min-w-full text-left text-sm">
-          <thead className="bg-slate-950/80 text-xs tracking-wide text-slate-500 uppercase">
+          <thead className="text-xs text-[var(--text-3)]">
             <tr>
-              <th className="px-4 py-3">When</th>
-              <th className="px-4 py-3">Action</th>
-              <th className="px-4 py-3">Resource</th>
-              <th className="px-4 py-3">Tenant</th>
+              <th className="px-3 py-2">Name</th>
+              <th className="px-3 py-2">Prefix</th>
+              <th className="px-3 py-2">Scope</th>
+              <th className="px-3 py-2">Last used</th>
+              <th className="px-3 py-2"></th>
             </tr>
           </thead>
           <tbody>
-            {filtered.map((log) => (
-              <tr key={log.id} className="border-t border-slate-800">
-                <td className="px-4 py-3 text-slate-400">
-                  {new Date(log.created_at).toLocaleString()}
+            {tokens.map((token) => (
+              <tr key={token.id} className="border-t border-[var(--line)]">
+                <td className="px-3 py-2">{token.name}</td>
+                <td className="mono px-3 py-2 text-xs">{token.token_prefix}</td>
+                <td className="px-3 py-2">
+                  {token.scope.kind === "overseer"
+                    ? "Overseer"
+                    : token.scope.kind === "tenant"
+                      ? "TenantAdmin"
+                      : "InstanceAgent"}
                 </td>
-                <td className="px-4 py-3 text-white">{log.action}</td>
-                <td className="px-4 py-3 text-slate-300">
-                  {log.resource_type}
-                  {log.resource_id ? ` · ${log.resource_id.slice(0, 8)}` : ""}
+                <td className="px-3 py-2 text-xs text-[var(--text-3)]">
+                  {token.last_used_at ? new Date(token.last_used_at).toLocaleString() : "—"}
                 </td>
-                <td className="px-4 py-3 font-mono text-xs text-slate-500">
-                  {log.tenant_id ?? "org"}
+                <td className="px-3 py-2">
+                  {token.revoked_at ? (
+                    "revoked"
+                  ) : (
+                    <Tiny
+                      onClick={() => {
+                        if (window.confirm(`Revoke ${token.name}?`)) {
+                          void api.revokeToken(token.id).then(reload);
+                        }
+                      }}
+                    >
+                      Revoke
+                    </Tiny>
+                  )}
                 </td>
               </tr>
             ))}
           </tbody>
         </table>
       </div>
+      <div className="card p-3">
+        <div className="flex gap-2">
+          <Tiny onClick={() => setTab("json")}>JSON</Tiny>
+          <Tiny onClick={() => setTab("curl")}>curl</Tiny>
+          <Tiny onClick={() => setTab("worker")}>Worker</Tiny>
+        </div>
+        <pre className="mono mt-3 overflow-x-auto text-xs text-[var(--text-2)]">{snippet}</pre>
+      </div>
+      <div className="card p-3">
+        <p className="text-sm font-medium">Webhooks</p>
+        {subs.length === 0 ? (
+          <p className="mt-2 text-sm text-[var(--text-3)]">No subscriptions.</p>
+        ) : (
+          subs.map((sub) => (
+            <p key={sub.id} className="mono mt-2 text-xs">
+              {sub.url}
+            </p>
+          ))
+        )}
+        <Bars values={deliveries.slice(0, 24).map((item) => (item.status === "delivered" ? 2 : 1))} />
+        <div className="mt-3 flex flex-wrap gap-2">
+          {instances.map((instance) => (
+            <Tiny
+              key={instance.id}
+              onClick={() =>
+                api.rotateWebhook(instance.id).then((result) => setWebhookSecret(result.secret))
+              }
+            >
+              Rotate {instance.name}
+            </Tiny>
+          ))}
+        </div>
+        {webhookSecret ? (
+          <p className="mono mt-2 break-all text-xs">
+            New secret {webhookSecret}. Copy it now. If a previous secret existed, it remains valid
+            for 24h.
+          </p>
+        ) : null}
+      </div>
+      {create ? (
+        <TokenModal
+          me={me}
+          tenants={tenants}
+          instances={instances}
+          onClose={() => setCreate(false)}
+          onCreated={() => {
+            void reload();
+          }}
+        />
+      ) : null}
     </section>
   );
 }
 
-function Header({ kicker, title, copy }: { kicker: string; title: string; copy: string }) {
+function AuditView({
+  tenants,
+  tenantScope,
+}: {
+  tenants: Tenant[];
+  tenantScope: string;
+}) {
+  const [logs, setLogs] = useState<AuditLog[]>([]);
+  const [outcome, setOutcome] = useState("");
+  const [action, setAction] = useState("");
+  const [search, setSearch] = useState("");
+  const [selected, setSelected] = useState<AuditLog | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const params = new URLSearchParams();
+    if (tenantScope) params.set("tenant_id", tenantScope);
+    if (outcome) params.set("outcome", outcome);
+    if (action) params.set("action", action);
+    const query = params.toString() ? `?${params}` : "";
+    api
+      .auditLogs(query)
+      .then(setLogs)
+      .catch((err: unknown) =>
+        setError(err instanceof Error ? err.message : "Failed to load audit logs"),
+      );
+  }, [action, outcome, tenantScope]);
+
+  const filtered = logs.filter((log) =>
+    search ? JSON.stringify(log).toLowerCase().includes(search.toLowerCase()) : true,
+  );
+  const buckets = useMemo(() => {
+    const allowed = filtered.filter((log) => (log.outcome ?? "allowed") === "allowed").length;
+    const blocked = filtered.filter((log) => log.outcome === "blocked").length;
+    const failed = filtered.filter((log) => log.outcome === "failed").length;
+    return [allowed, blocked, failed];
+  }, [filtered]);
+
+  return (
+    <section className="space-y-4">
+      <Hero title="Audit" copy="Append-only control-plane events." />
+      {error ? <ErrorState message={error} /> : null}
+      <OutcomeChart allowed={buckets[0]} blocked={buckets[1]} failed={buckets[2]} />
+      <div className="flex flex-wrap gap-2">
+        <select
+          value={outcome}
+          onChange={(event) => setOutcome(event.target.value)}
+          className="input border border-[var(--line)] bg-[var(--surface)] px-2 py-1.5 text-sm"
+        >
+          <option value="">All outcomes</option>
+          <option value="allowed">allowed</option>
+          <option value="blocked">blocked</option>
+          <option value="failed">failed</option>
+        </select>
+        <input
+          value={action}
+          onChange={(event) => setAction(event.target.value)}
+          className="input border border-[var(--line)] bg-[var(--surface)] px-2 py-1.5 text-sm"
+          placeholder="action"
+        />
+        <input
+          value={search}
+          onChange={(event) => setSearch(event.target.value)}
+          className="input border border-[var(--line)] bg-[var(--surface)] px-2 py-1.5 text-sm"
+          placeholder="Search"
+        />
+      </div>
+      {filtered.length === 0 ? (
+        <Empty title="No events" copy="Mutating API calls append rows here." />
+      ) : (
+        <div className="card overflow-x-auto">
+          <table className="min-w-full text-left text-sm">
+            <thead className="text-xs text-[var(--text-3)]">
+              <tr>
+                <th className="px-3 py-2">When</th>
+                <th className="px-3 py-2">Action</th>
+                <th className="px-3 py-2">Outcome</th>
+                <th className="px-3 py-2">Tenant</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filtered.map((log) => (
+                <tr
+                  key={log.id}
+                  className="cursor-pointer border-t border-[var(--line)]"
+                  onClick={() => setSelected(log)}
+                >
+                  <td className="px-3 py-2 text-[var(--text-2)]">
+                    {new Date(log.created_at).toLocaleString()}
+                  </td>
+                  <td className="mono px-3 py-2 text-xs">{log.action}</td>
+                  <td className="px-3 py-2">{log.outcome ?? "allowed"}</td>
+                  <td className="px-3 py-2">
+                    {tenants.find((tenant) => tenant.id === log.tenant_id)?.name ?? "org"}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {selected ? (
+        <Drawer title={selected.action} onClose={() => setSelected(null)}>
+          <pre className="mono overflow-x-auto text-xs">{JSON.stringify(selected, null, 2)}</pre>
+        </Drawer>
+      ) : null}
+    </section>
+  );
+}
+
+function PairModal({
+  tenants,
+  onClose,
+  onCreated,
+}: {
+  tenants: Tenant[];
+  onClose: () => void;
+  onCreated: (instance: Instance) => void;
+}) {
+  const [tenantId, setTenantId] = useState(tenants[0]?.id ?? "");
+  const [name, setName] = useState("");
+  const [engine, setEngine] = useState("evolution");
+  const [error, setError] = useState<string | null>(null);
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    try {
+      const instance = await api.createInstance({ tenant_id: tenantId, name, engine });
+      onCreated(instance);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to pair number");
+    }
+  }
+
+  return (
+    <Modal title="Pair number" onClose={onClose}>
+      <form onSubmit={submit} className="space-y-3">
+        <select
+          value={tenantId}
+          onChange={(event) => setTenantId(event.target.value)}
+          className="input w-full border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-sm"
+        >
+          {tenants.map((tenant) => (
+            <option key={tenant.id} value={tenant.id}>
+              {tenant.name}
+            </option>
+          ))}
+        </select>
+        <input
+          value={name}
+          onChange={(event) => setName(event.target.value)}
+          className="input w-full border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-sm"
+          placeholder="Display name"
+        />
+        <select
+          value={engine}
+          onChange={(event) => setEngine(event.target.value)}
+          className="input w-full border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-sm"
+        >
+          <option value="evolution">evolution</option>
+          <option value="whatsapp-rust">whatsapp-rust</option>
+        </select>
+        {error ? <ErrorState message={error} /> : null}
+        <button className="btn bg-[var(--accent)] px-3 py-2 text-sm font-semibold text-[var(--accent-ink)]">
+          Create and show QR
+        </button>
+      </form>
+    </Modal>
+  );
+}
+
+function TokenModal({
+  me,
+  tenants,
+  instances,
+  onClose,
+  onCreated,
+}: {
+  me: Me;
+  tenants: Tenant[];
+  instances: Instance[];
+  onClose: () => void;
+  onCreated: (token: string) => void;
+}) {
+  const [scope, setScope] = useState(me.scope.kind === "overseer" ? "tenant" : "instance");
+  const [tenantId, setTenantId] = useState(tenants[0]?.id ?? "");
+  const [instanceId, setInstanceId] = useState(instances[0]?.id ?? "");
+  const [name, setName] = useState("agent");
+  const [issued, setIssued] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    try {
+      const result = await api.issueToken({
+        scope,
+        tenant_id: tenantId,
+        instance_id: instanceId,
+        name,
+      });
+      setIssued(result.token);
+      onCreated(result.token);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to issue token");
+    }
+  }
+
+  return (
+    <Modal title="Create token" onClose={onClose}>
+      {issued ? (
+        <p className="mono text-sm">{issued}</p>
+      ) : (
+        <form onSubmit={submit} className="space-y-3">
+          <input
+            value={name}
+            onChange={(event) => setName(event.target.value)}
+            className="input w-full border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-sm"
+          />
+          <select
+            value={scope}
+            onChange={(event) => setScope(event.target.value)}
+            className="input w-full border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-sm"
+          >
+            {me.scope.kind === "overseer" ? <option value="overseer">Overseer</option> : null}
+            <option value="tenant">TenantAdmin</option>
+            <option value="instance">InstanceAgent</option>
+          </select>
+          {scope !== "overseer" ? (
+            <select
+              value={tenantId}
+              onChange={(event) => setTenantId(event.target.value)}
+              className="input w-full border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-sm"
+            >
+              {tenants.map((tenant) => (
+                <option key={tenant.id} value={tenant.id}>
+                  {tenant.name}
+                </option>
+              ))}
+            </select>
+          ) : null}
+          {scope === "instance" ? (
+            <select
+              value={instanceId}
+              onChange={(event) => setInstanceId(event.target.value)}
+              className="input w-full border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-sm"
+            >
+              {instances.map((instance) => (
+                <option key={instance.id} value={instance.id}>
+                  {instance.name}
+                </option>
+              ))}
+            </select>
+          ) : null}
+          {error ? <ErrorState message={error} /> : null}
+          <button className="btn bg-[var(--accent)] px-3 py-2 text-sm font-semibold text-[var(--accent-ink)]">
+            Issue
+          </button>
+        </form>
+      )}
+    </Modal>
+  );
+}
+
+function SlotCreateDrawer({
+  instances,
+  tenantScope,
+  onClose,
+  onCreated,
+}: {
+  instances: Instance[];
+  tenantScope: string;
+  onClose: () => void;
+  onCreated: () => Promise<void>;
+}) {
+  const [instanceId, setInstanceId] = useState(instances[0]?.id ?? "");
+  const [recipient, setRecipient] = useState("");
+  const [title, setTitle] = useState("");
+  const [when, setWhen] = useState(() => new Date(Date.now() + 3600000).toISOString().slice(0, 16));
+  const [error, setError] = useState<string | null>(null);
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    try {
+      await api.planSlots({
+        tenant_id: tenantScope || undefined,
+        slots: [
+          {
+            instance_id: instanceId,
+            recipient,
+            title,
+            scheduled_at: new Date(when).toISOString(),
+          },
+        ],
+      });
+      await onCreated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to plan slot");
+    }
+  }
+
+  return (
+    <Drawer title="New slot" onClose={onClose}>
+      <form onSubmit={submit} className="space-y-3">
+        <select
+          value={instanceId}
+          onChange={(event) => setInstanceId(event.target.value)}
+          className="input w-full border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-sm"
+        >
+          {instances.map((instance) => (
+            <option key={instance.id} value={instance.id}>
+              {instance.name}
+            </option>
+          ))}
+        </select>
+        <input
+          value={title}
+          onChange={(event) => setTitle(event.target.value)}
+          className="input w-full border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-sm"
+          placeholder="Title"
+        />
+        <input
+          value={recipient}
+          onChange={(event) => setRecipient(event.target.value)}
+          className="input mono w-full border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-sm"
+          placeholder="recipient JID"
+        />
+        <input
+          type="datetime-local"
+          value={when}
+          onChange={(event) => setWhen(event.target.value)}
+          className="input w-full border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-sm"
+        />
+        {error ? <ErrorState message={error} /> : null}
+        <button className="btn bg-[var(--accent)] px-3 py-2 text-sm font-semibold text-[var(--accent-ink)]">
+          Create idea
+        </button>
+      </form>
+    </Drawer>
+  );
+}
+
+function QuietEditor({
+  limit,
+  onSave,
+}: {
+  limit: RateLimit;
+  onSave: (body: {
+    quiet_hours_start?: number;
+    quiet_hours_end?: number;
+    timezone?: string;
+  }) => void;
+}) {
+  const [start, setStart] = useState(String(limit.quiet_hours_start ?? 22));
+  const [end, setEnd] = useState(String(limit.quiet_hours_end ?? 7));
+  const [tz, setTz] = useState(limit.timezone ?? "Africa/Lagos");
+  return (
+    <div className="mt-3 flex flex-wrap gap-2">
+      <input
+        value={start}
+        onChange={(event) => setStart(event.target.value)}
+        className="input w-16 border border-[var(--line)] bg-[var(--bg)] px-2 py-1 text-xs"
+      />
+      <input
+        value={end}
+        onChange={(event) => setEnd(event.target.value)}
+        className="input w-16 border border-[var(--line)] bg-[var(--bg)] px-2 py-1 text-xs"
+      />
+      <input
+        value={tz}
+        onChange={(event) => setTz(event.target.value)}
+        className="input border border-[var(--line)] bg-[var(--bg)] px-2 py-1 text-xs"
+      />
+      <Tiny
+        onClick={() =>
+          onSave({
+            quiet_hours_start: Number(start),
+            quiet_hours_end: Number(end),
+            timezone: tz,
+          })
+        }
+      >
+        Save quiet hours
+      </Tiny>
+      <span className="text-xs text-[var(--text-3)]">Local {tz} · stored with UTC worker clock</span>
+    </div>
+  );
+}
+
+function Palette({ onClose, onGo }: { onClose: () => void; onGo: (view: View) => void }) {
+  const [query, setQuery] = useState("");
+  const [active, setActive] = useState(0);
+  const items = NAV.flatMap((group) => group.items).filter((item) =>
+    item.label.toLowerCase().includes(query.toLowerCase()),
+  );
+  return (
+    <div className="fixed inset-0 z-30 flex items-start justify-center bg-black/40 pt-24">
+      <button className="absolute inset-0" onClick={onClose} aria-label="Close palette" />
+      <div className="card relative z-10 w-full max-w-lg p-3">
+        <input
+          autoFocus
+          value={query}
+          onChange={(event) => {
+            setQuery(event.target.value);
+            setActive(0);
+          }}
+          onKeyDown={(event) => {
+            if (event.key === "ArrowDown") {
+              event.preventDefault();
+              setActive((value) => Math.min(items.length - 1, value + 1));
+            } else if (event.key === "ArrowUp") {
+              event.preventDefault();
+              setActive((value) => Math.max(0, value - 1));
+            } else if (event.key === "Enter" && items[active]) {
+              event.preventDefault();
+              onGo(items[active].id);
+            }
+          }}
+          className="input w-full border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-sm"
+          placeholder="Jump to view"
+        />
+        <div className="mt-2">
+          {items.map((item, index) => (
+            <button
+              key={item.id}
+              onClick={() => onGo(item.id)}
+              className={`block w-full rounded-[8px] px-3 py-2 text-left text-sm ${
+                index === active ? "bg-[var(--elevated)]" : "hover:bg-[var(--hover)]"
+              }`}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function Hero({ title, copy }: { title: string; copy: string }) {
   return (
     <div>
-      <p className="text-[11px] font-semibold tracking-[0.28em] text-emerald-400 uppercase">
-        {kicker}
-      </p>
-      <h1 className="mt-2 text-3xl font-semibold tracking-tight text-white">{title}</h1>
-      <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-400">{copy}</p>
+      <h1 className="text-2xl font-semibold">{title}</h1>
+      <p className="mt-1 text-sm text-[var(--text-2)]">{copy}</p>
     </div>
   );
 }
 
-function Stat({ label, value }: { label: string; value: string }) {
+function HealthCard({
+  label,
+  value,
+  detail,
+}: {
+  label: string;
+  value: string;
+  detail: string;
+}) {
   return (
-    <div className="rounded-2xl border border-slate-800 bg-slate-950/50 p-4">
-      <p className="text-xs text-slate-500">{label}</p>
-      <p className="mt-2 text-2xl font-semibold text-white">{value}</p>
+    <div className="card p-3">
+      <p className="text-xs text-[var(--text-3)]">{label}</p>
+      <p className="mt-1 text-xl font-semibold">{value}</p>
+      <p className="mt-1 text-xs text-[var(--text-2)]">{detail}</p>
     </div>
   );
 }
 
-function StatusBadge({ state }: { state: string }) {
-  const open = state === "open";
+function Pill({
+  children,
+  tone,
+}: {
+  children: ReactNode;
+  tone: "green" | "amber" | "red" | "sky" | "zinc";
+}) {
+  const color =
+    tone === "green"
+      ? "var(--accent)"
+      : tone === "amber"
+        ? "var(--amber)"
+        : tone === "red"
+          ? "var(--red)"
+          : tone === "sky"
+            ? "var(--sky)"
+            : "var(--text-2)";
   return (
-    <span
-      className={`rounded-full px-2.5 py-1 text-[11px] font-medium ${
-        open ? "bg-emerald-400/15 text-emerald-300" : "bg-amber-400/15 text-amber-200"
-      }`}
-    >
-      {state}
+    <span className="badge px-2 py-0.5 text-xs" style={{ color, background: "var(--elevated)" }}>
+      {children}
     </span>
   );
 }
 
-function Banner({ children }: { children: ReactNode }) {
+function Progress({ value, max }: { value: number; max: number }) {
+  const pct = Math.min(100, Math.round((value / Math.max(max, 1)) * 100));
   return (
-    <p className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-200">
+    <div className="h-1.5 w-24 rounded-[999px] bg-[var(--elevated)]">
+      <div className="h-1.5 rounded-[999px] bg-[var(--accent)]" style={{ width: `${pct}%` }} />
+    </div>
+  );
+}
+
+function Bars({ values }: { values: number[] }) {
+  const max = Math.max(1, ...values);
+  return (
+    <svg width="96" height="24" aria-hidden="true">
+      {values.map((value, index) => {
+        const height = value === 0 ? 2 : Math.max(3, (value / max) * 22);
+        return (
+          <rect
+            key={index}
+            x={index * 4}
+            y={24 - height}
+            width="3"
+            height={height}
+            fill={value === 0 ? "var(--line-strong)" : "var(--accent)"}
+          />
+        );
+      })}
+    </svg>
+  );
+}
+
+function WarmupCurve() {
+  return (
+    <svg viewBox="0 0 240 80" className="card h-24 w-full p-2">
+      <polyline
+        fill="none"
+        stroke="var(--accent)"
+        strokeWidth="1.5"
+        points="10,60 50,60 90,45 140,30 220,18"
+      />
+      <text x="10" y="76" fill="var(--text-3)" fontSize="8">
+        T1 15
+      </text>
+      <text x="70" y="76" fill="var(--text-3)" fontSize="8">
+        T2 40
+      </text>
+      <text x="130" y="76" fill="var(--text-3)" fontSize="8">
+        T3 80
+      </text>
+      <text x="190" y="76" fill="var(--text-3)" fontSize="8">
+        T4
+      </text>
+    </svg>
+  );
+}
+
+function BurstChart() {
+  return (
+    <svg viewBox="0 0 240 48" className="card h-16 w-full p-2">
+      <polyline
+        fill="none"
+        stroke="var(--accent)"
+        strokeWidth="1.5"
+        points="8,36 28,12 48,12 68,36 110,36 130,12 150,12 170,36 220,36"
+      />
+    </svg>
+  );
+}
+
+function OutcomeChart({
+  allowed,
+  blocked,
+  failed,
+}: {
+  allowed: number;
+  blocked: number;
+  failed: number;
+}) {
+  const total = Math.max(1, allowed + blocked + failed);
+  return (
+    <div className="card p-3">
+      <svg viewBox="0 0 240 28" className="h-8 w-full">
+        <rect x="0" y="8" width={(allowed / total) * 240} height="12" fill="var(--accent)" />
+        <rect
+          x={(allowed / total) * 240}
+          y="8"
+          width={(blocked / total) * 240}
+          height="12"
+          fill="var(--amber)"
+        />
+        <rect
+          x={((allowed + blocked) / total) * 240}
+          y="8"
+          width={(failed / total) * 240}
+          height="12"
+          fill="var(--red)"
+        />
+      </svg>
+      <p className="mt-2 text-xs text-[var(--text-3)]">
+        Allowed {allowed} · Blocked {blocked} · Failed {failed}
+      </p>
+    </div>
+  );
+}
+
+function Meter({ label, value, max }: { label: string; value: number; max: number }) {
+  return (
+    <div>
+      <p className="text-xs text-[var(--text-3)]">
+        {label} {value.toFixed(2)}
+      </p>
+      <Progress value={value} max={max} />
+    </div>
+  );
+}
+
+function Tiny({ children, onClick }: { children: ReactNode; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="btn border border-[var(--line)] px-2 py-1 text-xs"
+    >
       {children}
-    </p>
+    </button>
+  );
+}
+
+function useEscape(onClose: () => void) {
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+}
+
+function Modal({
+  title,
+  onClose,
+  children,
+}: {
+  title: string;
+  onClose: () => void;
+  children: ReactNode;
+}) {
+  useEscape(onClose);
+  return (
+    <div className="fixed inset-0 z-20 flex items-center justify-center bg-black/40 p-4">
+      <button className="absolute inset-0" onClick={onClose} aria-label="Close" />
+      <div className="card relative z-10 w-full max-w-md p-4">
+        <div className="mb-3 flex items-center justify-between">
+          <h2 className="text-sm font-semibold">{title}</h2>
+          <button onClick={onClose} className="text-xs text-[var(--text-3)]">
+            Close
+          </button>
+        </div>
+        {children}
+      </div>
+    </div>
   );
 }
 
@@ -765,50 +2142,74 @@ function Drawer({
   onClose: () => void;
   children: ReactNode;
 }) {
+  useEscape(onClose);
   return (
-    <div className="fixed inset-0 z-20 flex justify-end bg-slate-950/70">
-      <button className="flex-1" onClick={onClose} aria-label="Close pairing drawer" />
-      <aside className="h-full w-full max-w-md border-l border-slate-800 bg-slate-950 p-6">
-        <div className="flex items-center justify-between">
-          <h2 className="text-lg font-semibold text-white">{title}</h2>
-          <button onClick={onClose} className="text-sm text-slate-400">
+    <div className="fixed inset-0 z-20 flex justify-end bg-black/40">
+      <button className="flex-1" onClick={onClose} aria-label="Close drawer" />
+      <aside className="h-full w-full max-w-[520px] border-l border-[var(--line)] bg-[var(--surface)] p-4">
+        <div className="mb-3 flex items-center justify-between">
+          <h2 className="text-sm font-semibold">{title}</h2>
+          <button onClick={onClose} className="text-xs text-[var(--text-3)]">
             Close
           </button>
         </div>
-        <div className="mt-4">{children}</div>
+        {children}
       </aside>
     </div>
   );
 }
 
-function Select({
-  label,
-  value,
-  onChange,
-  options,
-  disabled,
-}: {
-  label: string;
-  value: string;
-  onChange: (value: string) => void;
-  options: { value: string; label: string }[];
-  disabled?: boolean;
-}) {
+function Skeleton() {
+  return <div className="card h-32 animate-pulse bg-[var(--elevated)]" />;
+}
+
+function Empty({ title, copy }: { title: string; copy: string }) {
   return (
-    <label className="text-xs text-slate-400">
-      {label}
-      <select
-        value={value}
-        disabled={disabled}
-        onChange={(event) => onChange(event.target.value)}
-        className="mt-1 block min-w-48 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-      >
-        {options.map((option) => (
-          <option key={option.value || option.label} value={option.value}>
-            {option.label}
-          </option>
-        ))}
-      </select>
-    </label>
+    <div className="card p-6">
+      <p className="text-sm font-medium">{title}</p>
+      <p className="mt-1 text-sm text-[var(--text-3)]">{copy}</p>
+    </div>
   );
+}
+
+function ErrorState({ message }: { message: string }) {
+  return <p className="text-sm text-[var(--red)]">{message}</p>;
+}
+
+function campaignTone(status: string): "green" | "amber" | "red" | "sky" | "zinc" {
+  if (status === "sending" || status === "scheduled") return "sky";
+  if (status === "paused") return "amber";
+  if (status === "completed" || status === "approved") return "green";
+  return "zinc";
+}
+
+function campaignProgress(status: string): number {
+  if (status === "draft") return 0;
+  if (status === "approved") return 35;
+  if (status === "scheduled") return 55;
+  if (status === "sending") return 75;
+  if (status === "paused") return 75;
+  if (status === "completed") return 100;
+  return 0;
+}
+
+function expandSpintax(body: string): string[] {
+  const match = body.match(/\{([^{}]+)\}/);
+  if (!match) return [body];
+  return match[1].split("|").map((part) => body.replace(match[0], part));
+}
+
+function healthTone(health: string): "green" | "amber" | "red" | "sky" | "zinc" {
+  if (health === "connected") return "green";
+  if (health === "paused") return "amber";
+  if (health === "tripped") return "red";
+  return "sky";
+}
+
+function slotColor(status: string) {
+  if (status === "sent") return "color-mix(in srgb, var(--accent) 20%, transparent)";
+  if (status === "failed") return "color-mix(in srgb, var(--red) 20%, transparent)";
+  if (status === "queued") return "color-mix(in srgb, var(--sky) 20%, transparent)";
+  if (status === "approved") return "color-mix(in srgb, var(--accent) 12%, transparent)";
+  return "var(--elevated)";
 }
