@@ -1,0 +1,22 @@
+[package]
+name = "evolution-mcp-worker"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/hallelx2/evolution-rust"
+rust-version = "1.91"
+description = "Cloudflare Worker edge proxy for the stateless evolution-rust MCP server"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+worker = "0.10"
+
+[profile.release]
+lto = true
+strip = true
+codegen-units = 1

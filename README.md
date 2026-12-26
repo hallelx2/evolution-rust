@@ -8,8 +8,8 @@ stateless MCP server for Evolution API.
 | Path | Role |
 |---|---|
 | `crates/core` | Domain types, SQLite store, scoped repositories, `WhatsAppEngine` |
-| `crates/server` | HTTP API, bearer auth, tenant isolation, audit log |
-| `crates/mcp-worker` | Placeholder for Slice 2 (stateless MCP + Cloudflare Worker) |
+| `crates/server` | HTTP API, bearer auth, tenant isolation, audit log, `/mcp` |
+| `crates/mcp-worker` | Cloudflare Worker edge proxy for stateless MCP |
 | `ui/` | Placeholder for Slice 4 (embedded Overseer UI) |
 | `bench/` | Placeholder for Slice 5 (benchmark harness) |
 
@@ -26,6 +26,10 @@ Environment:
 - `WHATSAPP_ENGINE` — `mock` (default) or `evolution`
 - `EVOLUTION_BASE_URL` / `EVOLUTION_API_KEY` — required when `WHATSAPP_ENGINE=evolution`
 - `BOOTSTRAP_SECRET` — optional; enables `POST /api/bootstrap` on an empty database
+- `MCP_SERVICE_SECRET` — optional; when set, `POST /mcp` also requires `X-Evolution-Service-Secret`
+
+MCP clients POST JSON-RPC to `/mcp` with a scoped bearer token. Direct origin
+access can omit the service secret; the Cloudflare Worker always sends it.
 
 ## Test
 
@@ -33,4 +37,5 @@ Environment:
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+cargo check --manifest-path crates/mcp-worker/Cargo.toml --target wasm32-unknown-unknown
 ```

@@ -37,6 +37,12 @@ pub fn public_router() -> Router<AppState> {
     Router::new()
         .route("/health", get(health))
         .route("/api/bootstrap", post(bootstrap))
+        .route("/mcp", get(mcp_method_not_allowed))
+        .route("/mcp/", get(mcp_method_not_allowed))
+}
+
+async fn mcp_method_not_allowed() -> StatusCode {
+    StatusCode::METHOD_NOT_ALLOWED
 }
 
 async fn health() -> Json<HealthResponse> {

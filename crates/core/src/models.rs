@@ -1,7 +1,9 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{AuditLogId, InstanceId, OrganizationId, TenantId, TokenId};
+use crate::ids::{
+    AuditLogId, ContactNoteId, InstanceId, OrganizationId, StagedSendId, TenantId, TokenId,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Organization {
@@ -120,4 +122,59 @@ pub struct AuditLog {
 pub struct AuthContext {
     pub token_id: TokenId,
     pub scope: AuthScope,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContactNote {
+    pub id: ContactNoteId,
+    pub organization_id: OrganizationId,
+    pub tenant_id: TenantId,
+    pub instance_id: InstanceId,
+    pub contact_jid: String,
+    pub notes: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StagedSendStatus {
+    Draft,
+    Approved,
+    Rejected,
+    Sent,
+}
+
+impl StagedSendStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Draft => "draft",
+            Self::Approved => "approved",
+            Self::Rejected => "rejected",
+            Self::Sent => "sent",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "draft" => Some(Self::Draft),
+            "approved" => Some(Self::Approved),
+            "rejected" => Some(Self::Rejected),
+            "sent" => Some(Self::Sent),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StagedSend {
+    pub id: StagedSendId,
+    pub organization_id: OrganizationId,
+    pub tenant_id: TenantId,
+    pub instance_id: InstanceId,
+    pub to_jid: String,
+    pub body: String,
+    pub status: StagedSendStatus,
+    pub created_by_token_id: TokenId,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
 }
