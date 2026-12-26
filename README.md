@@ -1,66 +1,803 @@
 # evolution-rust
 
-Multi-tenant WhatsApp control plane in Rust, embedded Overseer UI, and a
-stateless MCP server for Evolution API.
+Multi-tenant WhatsApp fleet control plane in a single Rust binary, with an
+embedded Overseer UI, anti-ban outreach and content-calendar engine, HMAC
+webhook router, and a stateless MCP `2026-07-28` HTTP server. A Rust WASM
+Cloudflare Worker (`crates/mcp-worker`) sits in front of that MCP endpoint as
+an optional edge proxy.
 
-## Layout
+`evolution-rust` is the control plane for Evolution API: it owns tenants,
+scoped tokens, approvals, pacing, and audit, and talks to WhatsApp through a
+pluggable `WhatsAppEngine`. The default local engine is an in-memory mock.
+Production deployments typically proxy an existing Evolution API process, or
+compile the feature-flagged native `whatsapp-rust` 0.9 adapter.
+
+The committed benchmark artifact is an **8,262,344-byte** (~8.3 MB) release
+binary that already contains the eight-view Overseer SPA. Node is required
+only to rebuild `ui/`; the deployed process is the Rust binary plus SQLite.
+
+Workspace version is `0.1.0`. License metadata is MIT (`Cargo.toml`). The
+repository currently ships without a separate `LICENSE` file.
+
+## Why Rust / architecture
+
+A WhatsApp fleet control plane spends most of its time on authenticated
+SQLite reads, HMAC verification, and small JSON responses. Rust keeps that
+hot path in one process: Tokio + Axum for HTTP, SQLx for SQLite WAL, and
+`rust-embed` for the SPA. The release profile uses thin LTO, one codegen
+unit, symbol stripping, and `panic = "abort"`.
+
+```
+                    +---------------------------+
+                    |  AI agents / MCP clients  |
+                    +-------------+-------------+
+                                  |
+           +----------------------+----------------------+
+           |                                             |
+           v                                             v
+ +------------------------+                 +------------------------+
+ | crates/mcp-worker      |                 | POST /mcp              |
+ | Cloudflare Worker      |  --forward-->   | evolution-server       |
+ | (WASM edge proxy)      |                 | (direct origin)        |
+ +------------------------+                 +-----------+------------+
+                                                        |
+ +------------------------+                             |
+ | Human operators        |                             |
+ | Overseer UI  /         | ---- /api/* --------------->|
+ | rust-embed SPA         |                             |
+ +------------------------+                             |
+                                                        v
+                                          +---------------------------+
+                                          | evolution-server          |
+                                          | scoped auth, isolation,   |
+                                          | approvals, worker, audit  |
+                                          +------+-------------+------+
+                                                 |             |
+                         WhatsAppEngine trait    |             | SQLite WAL
+                                                 v             v
+                    +-------------------+   +---------------------------+
+                    | EvolutionAdapter  |   | audit_logs (append-only)  |
+                    |  -> evolution-api |   | auth + webhook caches     |
+                    | MockEngine        |   +---------------------------+
+                    | WhatsappRustEngine|
+                    |  whatsapp-rust 0.9|
+                    +---------+---------+
+                              |
+                              v
+                    WhatsApp numbers / instances
+```
+
+Request flow:
+
+1. Operators open `/`. The binary serves the embedded SPA, then the SPA
+   calls `/api/*` with `Authorization: Bearer evr_…`.
+2. Agents POST JSON-RPC to `/mcp` on the origin, or to the Cloudflare Worker,
+   which validates the bearer token against `GET {UPSTREAM_URL}/api/me` and
+   forwards to `{UPSTREAM_URL}/mcp`.
+3. Handlers resolve `InstanceId` (or tenant/org IDs) against the caller's
+   `AuthScope` before any engine call.
+4. Inbound Evolution events arrive at `POST /webhooks/evolution/{instance_id}`
+   and are authenticated with the per-instance webhook secret.
+5. Approved campaign and calendar jobs are claimed by the in-process outbound
+   worker, paced, and sent through `WhatsAppEngine`.
+
+### Workspace map
 
 | Path | Role |
 |---|---|
-| `crates/core` | Domain types, SQLite store, scoped repositories, `WhatsAppEngine` |
-| `crates/server` | HTTP API, bearer auth, tenant isolation, audit log, `/mcp`, webhooks |
-| `crates/mcp-worker` | Cloudflare Worker edge proxy for stateless MCP |
-| `ui/` | Overseer UI compiled into `crates/server` via `rust-embed` |
+| `crates/core` | Domain types, SQLite store, scoped repositories, anti-ban matchers, `WhatsAppEngine` adapters |
+| `crates/server` | HTTP API, bearer auth, tenant isolation, audit log, `/mcp`, webhooks, embedded UI, outbound worker |
+| `crates/mcp-worker` | Cloudflare Worker (`workers-rs`) edge proxy for stateless MCP. Excluded from the default Cargo workspace |
+| `ui/` | React + Vite + Tailwind Overseer UI, compiled into `crates/server` via `rust-embed` |
 | `bench/` | Reproducible Rust vs Node benchmark harness |
 
-## Run
+Host workspace members are `crates/core` and `crates/server`. `crates/mcp-worker`
+is checked separately for `wasm32-unknown-unknown`. Minimum Rust versions:
+workspace `1.85`, worker crate `1.91`.
+
+## Core capabilities
+
+### Multi-tenant fleet and multi-number onboarding
+
+One Overseer organization contains many tenants. Each tenant owns one or more
+WhatsApp instances (numbers). Overseer tokens can list and filter the whole
+org; TenantAdmin tokens stay inside one tenant; InstanceAgent tokens stay on
+one instance.
+
+Onboarding a number:
+
+1. Create the instance (`POST /api/instances` or
+   `POST /api/tenants/{tenant_id}/instances`).
+2. Fetch a pairing QR from `GET /api/instances/{instance_id}/qr`. The
+   Evolution adapter calls `GET /instance/connect/{engine_name}` on the
+   upstream API. If the engine returns a pairing code without an image, the
+   server renders an SVG QR data URL.
+3. Watch connection state on the Fleet view (`GET /api/fleet/overview` and
+   `GET /api/fleet/status`).
+
+Per-instance controls (Overseer / TenantAdmin):
+
+- Pause / resume sending: `POST /api/instances/{id}/pause`,
+  `POST /api/instances/{id}/resume`
+- Circuit-breaker reset: `POST /api/instances/{id}/breaker/reset`
+- Quiet hours and timezone: `PATCH /api/instances/{id}/rate-limits`
+  (`quiet_hours_start`, `quiet_hours_end`, `timezone`, `daily_cap`)
+- Emergency kill-switch: `POST /api/fleet/kill-switch` with
+  `{ "paused": true }` for every instance in the caller's scope, or
+  `{ "paused": true, "instance_id": "…" }` for one number. The Safety view
+  requires typing `STOP` before it fires the fleet-wide pause.
+
+Warm-up tiers shown in the UI come from `warmup_day` / `warmup_daily_cap` in
+`crates/core/src/outreach.rs` and `warmup_tier` in `crates/server/src/fleet.rs`:
+
+| Tier | Instance age | Daily cap |
+|---|---|---|
+| T1 | days 1–3 | 15 (or the configured `daily_cap`, whichever is lower) |
+| T2 | days 4–7 | 40 |
+| T3 | days 8–14 | 80 |
+| T4 | day 15+ | configured `daily_cap` (default **200**) |
+
+The start date is day 1. Quiet hours accept hours `0..=23` in the instance
+timezone. Supported timezone labels include `UTC`, `GMT`, `UTC+1`,
+`UTC-05:30`, and named zones such as `Africa/Lagos`, `Europe/London`,
+`America/New_York`, and `Asia/Kolkata` (see `normalize_timezone`).
+
+### Scoped auth and security
+
+Bearer tokens are generated as `evr_` plus 32 random bytes hex-encoded
+(`generate_token`). Only the SHA-256 hex digest is stored. Token list
+responses expose metadata and the `evr_` prefix; they never include the raw
+secret or the full hash.
+
+| Scope (`POST /api/tokens`) | UI label | Reach |
+|---|---|---|
+| `overseer` | Overseer | Whole organization |
+| `tenant` or `tenant_admin` | TenantAdmin | One tenant |
+| `instance` or `instance_agent` | InstanceAgent | One WhatsApp instance |
+
+InstanceAgent tokens can read their instance and stage outbound drafts
+(`POST /api/instances/{id}/stage-send`, MCP `stage_send`). Live REST send
+(`POST /api/instances/{id}/messages`), fleet pause/resume, breaker reset,
+kill-switch, token issue/list/revoke, webhook rotation, and approval
+decisions require Overseer or TenantAdmin (`AuthScope::can_administer`).
+
+Auth resolution hashes the presented bearer token and looks it up in an
+in-memory cache (`AUTH_CACHE_CAPACITY` = 4096). Revoking a token writes
+`revoked_at` and evicts that hash immediately, so the next request is
+unauthorized. Per-instance webhook auth uses a second in-memory cache that
+is invalidated on secret rotation.
+
+Every repository query takes `AuthScope`. Cross-tenant instance IDs return
+forbidden. Mutating API calls append an `audit_logs` row. Outcomes are
+`allowed`, `blocked`, or `failed`. SQLite triggers abort `UPDATE` and
+`DELETE` on `audit_logs` (`audit_logs is append-only`).
+
+Inbound Evolution webhooks are public (no bearer token) and authenticated
+per instance:
+
+- HMAC-SHA256 of the raw body, presented as `x-hub-signature-256`
+  (`sha256=` prefix optional). Also accepted: `x-webhook-signature`,
+  `x-evolution-signature`.
+- Shared-secret headers: `x-webhook-secret`, `x-evolution-secret`,
+  `x-evolution-webhook-secret`.
+
+`POST /api/instances/{id}/webhook-secret` rotates the secret (`whsec_…`).
+When a previous secret exists, the default grace window is **24 hours**
+(`grace_hours`, default 24). During that window both the new and previous
+secrets verify.
+
+Empty databases can be initialized with `POST /api/bootstrap` when
+`BOOTSTRAP_SECRET` is set. The handler creates one organization, one tenant,
+an Overseer token, and a TenantAdmin token. A second bootstrap on a
+non-empty database returns conflict.
+
+### Human-in-the-loop approvals and AI-native MCP (`2026-07-28`)
+
+Outbound agent traffic is draft-gated by default. MCP `stage_send` and the
+inbox `POST /api/instances/{id}/stage-send` write a `staged_sends` row in
+`draft` and do not call the engine. A live MCP send happens only when the
+instance has `instance_auto_send_policies.auto_send_policy` enabled. There
+is no HTTP route that flips that flag; tests set it through the store.
+
+The Approvals view unifies three queues:
+
+- staged sends in `draft`
+- campaigns still in `draft` with `submitted_for_approval = 1`
+- calendar slots in `drafted`
+
+Operators can approve, reject, or request an edit
+(`POST /api/approvals/{id}/approve|reject|request-edit`). Request-edit
+moves a staged send to `needs_edit` and stores the note.
+
+MCP is JSON-RPC 2.0 over `POST /mcp` (and `POST /mcp/`). `GET /mcp` returns
+405. Protocol version is `2026-07-28`. Server name is `evolution-rust`,
+version `0.1.0`.
+
+JSON-RPC methods:
+
+| Method | Role |
+|---|---|
+| `server/discover` | Protocol `2026-07-28` discovery (`ttlMs` 3,600,000) |
+| `initialize` | Compatibility handshake; returns `protocolVersion` `2026-07-28` |
+| `tools/list` | Deterministic, name-sorted tool list (`ttlMs` 300,000) |
+| `tools/call` | Invoke one tool; `Mcp-Name` must match `params.name` |
+
+Required headers on protocol `2026-07-28` (except `initialize`, which may
+omit `MCP-Protocol-Version`):
+
+- `MCP-Protocol-Version: 2026-07-28`
+- `Mcp-Method: <json-rpc method>`
+- `Mcp-Name: <tool name>` on `tools/call`
+
+When `MCP_SERVICE_SECRET` is set, `POST /mcp` also requires
+`X-Evolution-Service-Secret`. Direct origin clients can omit that header
+when the env var is unset. The Cloudflare Worker always sends it.
+
+Registered tools (`tools/list` order):
+
+| Tool | Purpose |
+|---|---|
+| `add_recipients` | Add recipient phone numbers or JIDs to a draft campaign |
+| `create_campaign` | Create a draft outreach campaign on an owned instance |
+| `draft_calendar_item` | Draft the outbound body for a planned calendar slot |
+| `draft_sequence` | Replace the draft message sequence for a draft campaign |
+| `get_calendar` | List content-calendar slots in the caller's scope |
+| `get_thread_context` | Recent messages and contact notes for a thread (`limit` default 50, clamp 1–200) |
+| `instance_health` | Connection health for an owned instance |
+| `list_instances` | Instances visible to the authenticated scope |
+| `list_threads` | Inbox threads for an owned instance |
+| `pause_campaign` | Pause a sending campaign |
+| `plan_calendar_slots` | Plan one or more calendar slots |
+| `reschedule_slot` | Move a slot that has not been queued or sent |
+| `search_messages` | Case-insensitive substring search on an owned instance |
+| `stage_send` | Stage outbound text as a draft unless auto-send is enabled |
+| `submit_campaign_for_approval` | Submit a draft campaign after recipients and a sequence exist |
+| `upsert_contact_notes` | Create or replace operator notes for a contact |
+
+Copy-pasteable origin call (`tools/list`):
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/mcp \
+  -H "Authorization: Bearer evr_YOUR_TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -H "MCP-Protocol-Version: 2026-07-28" \
+  -H "Mcp-Method: tools/list" \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "tools/list",
+    "params": {
+      "_meta": {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": { "name": "curl", "version": "0.0.1" },
+        "io.modelcontextprotocol/clientCapabilities": {}
+      }
+    }
+  }'
+```
+
+Stage a draft send:
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/mcp \
+  -H "Authorization: Bearer evr_YOUR_TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "MCP-Protocol-Version: 2026-07-28" \
+  -H "Mcp-Method: tools/call" \
+  -H "Mcp-Name: stage_send" \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 2,
+    "method": "tools/call",
+    "params": {
+      "name": "stage_send",
+      "arguments": {
+        "instance_id": "INSTANCE_UUID",
+        "to": "15551234567",
+        "text": "Hello from Overseer"
+      }
+    }
+  }'
+```
+
+Example MCP client JSON (HTTP transport against the origin):
+
+```json
+{
+  "mcpServers": {
+    "evolution": {
+      "url": "http://127.0.0.1:8080/mcp",
+      "headers": {
+        "Authorization": "Bearer evr_YOUR_TOKEN",
+        "MCP-Protocol-Version": "2026-07-28"
+      }
+    }
+  }
+}
+```
+
+Point the same client at the Worker URL after deploying `crates/mcp-worker`.
+The Worker still requires the scoped bearer token; it injects
+`X-Evolution-Service-Secret` on the upstream hop.
+
+Campaign state machine (`crates/core/src/outreach.rs`):
+
+`draft → approved → scheduled → sending → paused → completed`, with
+`paused → sending` resume and `sending → completed` when the queue drains.
+
+Calendar slot state machine (`crates/core/src/calendar.rs`):
+
+`idea → drafted → approved → queued → sent | failed`. Drafted slots can
+return to `idea`. Reschedule is allowed in `idea`, `drafted`, and
+`approved`.
+
+### Anti-ban and behavioral pattern engine
+
+Constants below are taken from `crates/core/src/anti_ban.rs`,
+`crates/core/src/outreach.rs`, and `crates/server/src/worker.rs`.
+
+**Warm-up ramp.** See the T1–T4 table above. The worker consumes one send
+from the warm-up-adjusted daily cap with `try_consume_daily_send`. The UTC
+date key resets `sent_count` at midnight UTC.
+
+**Burst-and-rest pacing** (`BurstRestConfig::default`):
+
+| Constant | Default |
+|---|---|
+| `burst_min` | 2 |
+| `burst_max` | 5 |
+| `typing_ms_per_char` | 35 |
+| `typing_ms_min` | 400 |
+| `typing_ms_max` | 4,000 |
+| `rest_ms_min` | 8,000 |
+| `rest_ms_max` | 25,000 |
+
+After `burst_target` sends (chosen in `2..=5`), the instance rests for
+8–25 seconds. During a burst, each send waits a typing delay of
+`chars * 35` ms, clamped to 400–4,000 ms. Pacing state is stored in
+`instance_pacing_state`.
+
+**Spintax.** Templates use `{a|b|c}` groups, including nested groups. The
+choice is SHA-256 of `idempotency_key:group_index`, so retries of the same
+job stay identical while different recipients/steps can diverge.
+Idempotency keys are `tenant_id:recipient:step_id`.
+
+**Content similarity.** Bodies are lowercased, punctuation-stripped, and
+whitespace-collapsed. Jaccard similarity on the token sets blocks a send
+when at least **3** bodies score **≥ 0.85**. The worker first compares the
+candidate against the last **6 hours** of sends plus other queued bodies on
+the same instance. `evaluate_pre_send` then re-checks content inside the
+one-hour `PatternMatchConfig` window.
+
+**Cadence regularity.** After at least **5** timestamps, a coefficient of
+variation **≤ 0.08** on inter-arrival seconds pauses the instance
+(`robotic send cadence detected`).
+
+**Velocity spike.** Hourly baseline is the mean of non-empty buckets from
+1–6 hours ago. A spike is flagged when baseline **≥ 4.0** and the current
+hour count is **> 3.0 × baseline**.
+
+**One-way outbound ratio.** Each successful send increments
+`unreplied_outbound`. An inbound reply resets it to 0
+(`POST /api/instances/{id}/inbound-replies`). When unreplied outbound
+reaches `max_unreplied_outbound` (default **50**), the instance pauses
+with reason `one-way outbound ratio exceeded`.
+
+**Recipient opt-out and cooldown.** Opted-out recipients skip the job.
+Cooldown defaults to **86,400** seconds since `last_outbound_at`. Inbox
+replies lock when the contact is opted out or in cooldown.
+
+**Quiet hours.** If both `quiet_hours_start` and `quiet_hours_end` are set
+and differ, jobs defer while the local hour is inside the window. Windows
+may wrap midnight (`22` → `7`).
+
+**Disconnect / error circuit breaker.** If engine state is not `open`, the
+worker trips the instance breaker (`instance disconnected`). Consecutive
+send errors trip the breaker at `WORKER_ERROR_SPIKE_THRESHOLD` (default
+**3**). An open breaker pauses the instance and any `sending` campaigns on
+it. Resume is rejected until `POST /api/instances/{id}/breaker/reset`.
+
+**Worker loop defaults:** poll every 500 ms, claim up to 25 jobs, reclaim
+claims older than 30 seconds. Jobs left in `sending` after a crash are
+marked failed (`worker restarted during send`) — at-most-once, not
+resent. Set `WORKER_DISABLED=1` to skip spawning the worker.
+
+Pattern, cadence, or velocity blocks pause that instance only and append
+`worker.pattern_pause`. Other numbers keep sending.
+
+Rate-limit defaults stored per instance (`RateLimitDefaults`):
+
+| Field | Default |
+|---|---|
+| `daily_cap` | 200 |
+| `min_recipient_cooldown_secs` | 86,400 |
+| `max_unreplied_outbound` | 50 |
+| `quiet_hours_start` / `quiet_hours_end` | unset |
+| `jitter_ms_min` / `jitter_ms_max` | 250 / 1,500 |
+| `timezone` | `UTC` |
+
+`POST /api/instances/{id}/rate-limits` can update those stored fields.
+The live worker delay path uses `BurstRestConfig`, not the stored jitter
+pair.
+
+### Embedded eight-view Overseer UI
+
+The SPA is compiled from `ui/` and served from `/` plus client routes
+(`/inbox`, `/approvals`, `/campaigns`, `/calendar`, `/safety`, `/access`,
+`/audit`). Sign-in is a scoped bearer token stored in `localStorage`
+(`overseer.token`). Dark/light mode persists as `overseer.theme`.
+`Cmd+K` / `Ctrl+K` opens the view palette.
+
+| View | Path | What it does |
+|---|---|---|
+| Fleet Overview | `/` | Connected numbers, warm-up caps, 24h heartbeat, QR pairing, pause/resume, breaker reset |
+| Unified Inbox | `/inbox` | Threads across numbers, inbound messages, draft-gated replies, opt-out/cooldown lock |
+| Approvals Queue | `/approvals` | Staged sends, submitted campaigns, drafted calendar slots, risk meters, approve / request-edit / reject |
+| Outreach Campaigns | `/campaigns` | Create drafts, recipients, spintax sequences, submit / approve / schedule / pause / resume |
+| Content Calendar | `/calendar` | Week and month slots, draft, approve, reschedule |
+| Anti-Ban & Safety Console | `/safety` | Warm-up curve, quiet hours, one-way ratio, pattern alerts, kill-switch |
+| Access / MCP / Webhooks | `/access` | Token issue/revoke, MCP connect snippets, webhook subscriptions, 24h secret rotation |
+| Audit Log | `/audit` | Append-only events filtered by tenant, outcome, and action |
+
+`ui/dist` is committed so `cargo build -p evolution-server` can embed the
+SPA without a Node rebuild. Rebuild the UI after changing `ui/src`.
+
+## Quickstart and deployment
+
+### Prerequisites
+
+- Rust toolchain meeting workspace `rust-version = "1.85"` (`rustfmt` and
+  `clippy` for CI)
+- Node.js and npm, only to rebuild `ui/`
+- Python 3, to run `./bench/run.sh`
+- Optional: Wrangler, `wasm32-unknown-unknown`, and `worker-build` to deploy
+  `crates/mcp-worker`
+- Optional native engine: `libsqlite3-dev` and `pkg-config` (CI installs
+  these for `--features native-whatsapp-rust`)
+
+### Build and run locally
 
 ```bash
 # Rebuild the embedded UI after changing ui/
 (cd ui && npm ci && npm run build)
-cargo run -p evolution-server
+
+# Default: mock WhatsApp engine, SQLite file evolution.db, bind 127.0.0.1:8080
+cargo run --release -p evolution-server
 ```
 
-The release binary serves the Overseer SPA on `/`, REST on `/api/*`, MCP on
-`/mcp`, and inbound Evolution webhooks on `/webhooks/evolution/{instance_id}`.
-
-Environment:
-
-- `DATABASE_URL` — SQLite URL (default `sqlite:evolution.db?mode=rwc`)
-- `BIND_ADDR` — listen address (default `127.0.0.1:8080`)
-- `WHATSAPP_ENGINE` — `mock` (default), `evolution`, or `whatsapp-rust`
-- `EVOLUTION_BASE_URL` / `EVOLUTION_API_KEY` — required when `WHATSAPP_ENGINE=evolution`
-- `WHATSAPP_RUST_LIVE` — set to `1` with `--features native-whatsapp-rust` to bind a live `whatsapp-rust` session; otherwise the native engine uses an in-process simulated transport
-- `WHATSAPP_RUST_STORE_DIR` — session directory for live native instances (default `whatsapp-rust-sessions`)
-- `BOOTSTRAP_SECRET` — optional; enables `POST /api/bootstrap` on an empty database
-- `MCP_SERVICE_SECRET` — optional; when set, `POST /mcp` also requires `X-Evolution-Service-Secret`
-- `WORKER_DISABLED` — set to `1` to skip the paced outbound worker
-- `WORKER_ERROR_SPIKE_THRESHOLD` — consecutive send errors that open the per-instance circuit breaker (default `3`)
-- Per-instance webhook secrets are rotated with `POST /api/instances/{id}/webhook-secret`
-
-MCP clients POST JSON-RPC to `/mcp` with a scoped bearer token. Direct origin
-access can omit the service secret; the Cloudflare Worker always sends it.
-
-## Test
+Native adapter (simulated transport unless `WHATSAPP_RUST_LIVE` is set):
 
 ```bash
-(cd ui && npm ci && npm run build)
+WHATSAPP_ENGINE=whatsapp-rust \
+  cargo run --release -p evolution-server --features native-whatsapp-rust
+```
+
+Live `whatsapp-rust` sessions:
+
+```bash
+WHATSAPP_ENGINE=whatsapp-rust \
+WHATSAPP_RUST_LIVE=1 \
+WHATSAPP_RUST_STORE_DIR=whatsapp-rust-sessions \
+  cargo run --release -p evolution-server --features native-whatsapp-rust
+```
+
+`WHATSAPP_RUST_LIVE=1` without the Cargo feature fails at engine selection.
+Accepted live values: `1`, `true`, `TRUE`, `yes`.
+
+Proxy an existing Evolution API:
+
+```bash
+WHATSAPP_ENGINE=evolution \
+EVOLUTION_BASE_URL=https://evolution.example \
+EVOLUTION_API_KEY=... \
+  cargo run --release -p evolution-server
+```
+
+Bootstrap an empty database:
+
+```bash
+BOOTSTRAP_SECRET=dev-bootstrap cargo run --release -p evolution-server
+
+curl -sS -X POST http://127.0.0.1:8080/api/bootstrap \
+  -H "Content-Type: application/json" \
+  -d '{
+    "secret": "dev-bootstrap",
+    "organization_name": "Acme",
+    "tenant_name": "Sales"
+  }'
+```
+
+The response includes `overseer_token` and `tenant_token`. Paste the
+Overseer token into the UI at `http://127.0.0.1:8080/`.
+
+Health check: `GET /health` returns
+`{"status":"ok","service":"evolution-server"}`.
+
+### Environment variables
+
+Verified from `crates/server/src/main.rs`, `crates/server/src/worker.rs`,
+`crates/core/src/engine/mod.rs`, and `crates/core/src/engine/whatsapp_rust.rs`.
+Tracing also honors `RUST_LOG` through `EnvFilter::from_default_env()`.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `DATABASE_URL` | `sqlite:evolution.db?mode=rwc` | SQLite URL. File databases use WAL |
+| `BIND_ADDR` | `127.0.0.1:8080` | Listen address |
+| `WHATSAPP_ENGINE` | `mock` | `mock`, `evolution`, `whatsapp-rust`, or alias `native-whatsapp-rust` |
+| `EVOLUTION_BASE_URL` | — | Required when `WHATSAPP_ENGINE=evolution` |
+| `EVOLUTION_API_KEY` | — | Required when `WHATSAPP_ENGINE=evolution`; sent as the `apikey` header |
+| `WHATSAPP_RUST_LIVE` | unset | `1` / `true` / `TRUE` / `yes` binds a live native session |
+| `WHATSAPP_RUST_STORE_DIR` | `whatsapp-rust-sessions` | Directory for live native session databases |
+| `BOOTSTRAP_SECRET` | unset | Enables `POST /api/bootstrap` on an empty database |
+| `MCP_SERVICE_SECRET` | unset | When set, `POST /mcp` requires `X-Evolution-Service-Secret` |
+| `WORKER_DISABLED` | unset | `1` skips the paced outbound worker |
+| `WORKER_ERROR_SPIKE_THRESHOLD` | `3` | Consecutive send errors that open the per-instance circuit breaker |
+| `RUST_LOG` | tracing default | Log filter for `tracing-subscriber` |
+
+Cloudflare Worker (`crates/mcp-worker/wrangler.toml` and `src/lib.rs`):
+
+| Name | Where | Purpose |
+|---|---|---|
+| `UPSTREAM_URL` | `[vars]` | HTTPS origin of `evolution-server` |
+| `UPSTREAM_SERVICE_SECRET` | Wrangler secret (or var fallback) | Must match origin `MCP_SERVICE_SECRET` |
+
+Benchmark knobs (`bench/run.py`): `BENCH_LATENCY_SAMPLES` (default 40),
+`BENCH_BURST_MESSAGES` (default 200), optional `NODE_TARGET_URL`,
+`NODE_API_KEY` (default `bench-node-key`), `NODE_INSTANCE` (default
+`bench-1`).
+
+Per-instance webhook secrets are rotated with
+`POST /api/instances/{id}/webhook-secret`; they are not process env vars.
+
+### Deploy the Cloudflare Worker
+
+```bash
+cd crates/mcp-worker
+# Set UPSTREAM_URL in wrangler.toml [vars] to the HTTPS origin.
+npx wrangler secret put UPSTREAM_SERVICE_SECRET
+npx wrangler deploy
+```
+
+The origin must set `MCP_SERVICE_SECRET` to the same value. The Worker:
+
+1. Accepts `POST /mcp` or `POST /`.
+2. Requires `Authorization: Bearer …`.
+3. Validates the token with `GET {UPSTREAM_URL}/api/me`.
+4. Enforces `MCP-Protocol-Version`, `Mcp-Method`, and `Mcp-Name`.
+5. Forwards to `{UPSTREAM_URL}/mcp` with the original bearer token and
+   `X-Evolution-Service-Secret`.
+
+Check the crate without deploying:
+
+```bash
+rustup target add wasm32-unknown-unknown
+cargo check --manifest-path crates/mcp-worker/Cargo.toml --target wasm32-unknown-unknown
+```
+
+### Tests and benchmarks
+
+CI (`.github/workflows/ci.yml`) runs:
+
+```bash
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+rustup target add wasm32-unknown-unknown
 cargo check --manifest-path crates/mcp-worker/Cargo.toml --target wasm32-unknown-unknown
-cargo build --release -p evolution-server
-```
-
-Native live binding (optional):
-
-```bash
+cargo clippy -p evolution-core -p evolution-server --features native-whatsapp-rust --all-targets -- -D warnings
 cargo test -p evolution-core --features native-whatsapp-rust
-cargo clippy -p evolution-core --features native-whatsapp-rust --all-targets -- -D warnings
 ```
 
-Benchmarks:
+`cargo test --workspace` does not rebuild `ui/`; keep `ui/dist/index.html`
+present (`crates/server/build.rs` panics if it is missing).
 
 ```bash
 ./bench/run.sh
 ```
+
+The driver builds `evolution-server` in release mode, starts it with the
+mock engine, starts `bench/node-baseline/server.js`, and writes
+`bench/results/latest.json` and `bench/results/latest.md`.
+
+## REST API and webhook reference
+
+Authenticated routes require `Authorization: Bearer evr_…`. Public routes
+are `GET /health`, `POST /api/bootstrap` (when `BOOTSTRAP_SECRET` is set),
+and `POST /webhooks/evolution/{instance_id}`.
+
+Error bodies are `{ "error": "<code>", "message": "<text>" }` with codes
+`unauthorized`, `forbidden`, `not_found`, `invalid_request`, `conflict`,
+`engine_error`, `internal`.
+
+### Fleet / instances
+
+| Method | Path | Notes |
+|---|---|---|
+| `GET` | `/api/me` | Token id and scope |
+| `GET` | `/api/organization` | Caller's organization |
+| `GET` `POST` | `/api/tenants` | List / create tenants |
+| `GET` | `/api/tenants/{tenant_id}` | One tenant |
+| `GET` `POST` | `/api/tenants/{tenant_id}/instances` | List / create (`name`, `engine_name`) |
+| `GET` `POST` | `/api/instances` | List visible instances; `POST` pairs a number (`name`, optional `engine`, `engine_name`, `tenant_id`) |
+| `GET` | `/api/instances/{instance_id}` | Instance record |
+| `GET` | `/api/instances/{instance_id}/status` | Engine connection state |
+| `GET` | `/api/instances/{instance_id}/qr` | Pairing QR / code |
+| `GET` | `/api/instances/{instance_id}/chats` | Engine chat list |
+| `GET` | `/api/instances/{instance_id}/messages?chat_id=` | Engine messages |
+| `POST` | `/api/instances/{instance_id}/messages` | Live text send (`to`, `text`); InstanceAgent forbidden |
+| `GET` | `/api/fleet/status` | Map of instance id → engine status |
+| `GET` | `/api/fleet/overview` | Fleet health, warm-up, breakers, approval counts |
+| `POST` | `/api/fleet/kill-switch` | `{ "paused": bool, "instance_id"?: uuid }` |
+| `POST` | `/api/instances/{instance_id}/pause` | Operator pause |
+| `POST` | `/api/instances/{instance_id}/resume` | Resume if breaker is closed |
+| `POST` | `/api/instances/{instance_id}/breaker/reset` | Close breaker and unpause |
+| `GET` | `/api/instances/{instance_id}/heartbeat` | 24 hourly send buckets |
+| `GET` `POST` `PATCH` | `/api/instances/{instance_id}/rate-limits` | Read / configure / patch caps, quiet hours, timezone |
+
+### Inbox and approvals
+
+| Method | Path | Notes |
+|---|---|---|
+| `GET` | `/api/inbound-messages` | Optional `tenant_id`, `instance_id` |
+| `POST` | `/api/instances/{instance_id}/stage-send` | Draft outbound (`to`, `text`); InstanceAgent allowed |
+| `GET` | `/api/instances/{instance_id}/recipient-state?recipient=` | Opt-out and cooldown |
+| `POST` | `/api/instances/{instance_id}/inbound-replies` | Reset unreplied outbound counter |
+| `POST` | `/api/tenants/{tenant_id}/recipient-suppressions` | Opt out a recipient |
+| `GET` | `/api/approvals` | Unified draft queue |
+| `GET` | `/api/approvals/{approval_id}` | Detail, spintax preview, risk meters |
+| `POST` | `/api/approvals/{approval_id}/approve` | Admin only |
+| `POST` | `/api/approvals/{approval_id}/reject` | Admin only |
+| `POST` | `/api/approvals/{approval_id}/request-edit` | `{ "note": "…" }` |
+
+### Outreach and calendar
+
+| Method | Path | Notes |
+|---|---|---|
+| `GET` `POST` | `/api/campaigns` | List / create (`instance_id`, `name`, optional `tenant_id`) |
+| `GET` | `/api/campaigns/{campaign_id}` | Campaign plus recipients and steps |
+| `POST` | `/api/campaigns/{campaign_id}/recipients` | `{ "recipients": ["…"] }` |
+| `POST` | `/api/campaigns/{campaign_id}/sequence` | `{ "steps": [{ "body", "delay_secs" }] }` |
+| `POST` | `/api/campaigns/{campaign_id}/submit` | Submit draft for approval |
+| `POST` | `/api/campaigns/{campaign_id}/approve` | Approve submitted draft |
+| `POST` | `/api/campaigns/{campaign_id}/schedule` | `{ "scheduled_at"?: RFC3339 }` and enqueue jobs |
+| `POST` | `/api/campaigns/{campaign_id}/pause` | Pause a sending campaign |
+| `POST` | `/api/campaigns/{campaign_id}/resume` | Resume a paused campaign |
+| `GET` | `/api/calendar` | Optional `tenant_id`, `from`, `to` |
+| `POST` | `/api/calendar/slots` | Plan slots |
+| `POST` | `/api/calendar/slots/{slot_id}/draft` | `{ "body": "…" }` |
+| `POST` | `/api/calendar/slots/{slot_id}/approve` | Approve a drafted slot and enqueue its outbound job |
+| `POST` | `/api/calendar/slots/{slot_id}/reschedule` | `{ "scheduled_at": RFC3339 }` |
+
+### Access, tokens, webhooks
+
+| Method | Path | Notes |
+|---|---|---|
+| `GET` `POST` | `/api/tokens` | List metadata / issue (`scope`, optional `tenant_id`, `instance_id`, `name`, `expires_at`) |
+| `POST` | `/api/tokens/{token_id}/revoke` | Revoke and evict auth cache |
+| `GET` `POST` | `/api/webhooks/subscriptions` | Tenant subscriber URLs (`http://` or `https://`) |
+| `GET` | `/api/webhooks/deliveries` | Fan-out delivery attempts |
+| `POST` | `/api/instances/{instance_id}/webhook-secret` | Rotate; optional `{ "grace_hours": 24 }` |
+| `POST` | `/webhooks/evolution/{instance_id}` | Inbound Evolution events; HMAC or shared secret |
+| `POST` | `/api/bootstrap` | Empty-database init |
+
+Inbound handler behavior: authenticate the instance, ignore events other
+than `messages.upsert` / `messages_upsert`, insert unique
+`(instance_id, provider_message_id)` rows, then POST a normalized
+`messages.upsert` payload to each tenant subscription (up to 3 attempts).
+
+### Audit
+
+| Method | Path | Notes |
+|---|---|---|
+| `GET` | `/api/audit-logs` | Optional `tenant_id`, `outcome`, `action`, `instance_id` |
+
+### MCP
+
+| Method | Path | Notes |
+|---|---|---|
+| `POST` | `/mcp` | JSON-RPC (`/mcp/` accepted) |
+| `GET` | `/mcp` | 405 Method Not Allowed |
+
+## Measured performance benchmarks
+
+Numbers below are copied from `bench/results/latest.md` (generated
+`2026-12-26T14:40:26Z`). Reproduce with `./bench/run.sh`.
+
+Methodology from that report:
+
+- Rust target: release `evolution-server` with `WHATSAPP_ENGINE=mock`
+- Node target: local `bench/node-baseline` unless `NODE_TARGET_URL` is set
+- Latency: sequential HTTP samples after one warmup; p50/p95/p99 use linear
+  interpolation (`BENCH_LATENCY_SAMPLES` default 40)
+- RSS: `/proc/<pid>/status` `VmRSS` after instance create (idle) and after
+  status+chat reads (active)
+- Burst: 200 sequential writes. Node uses `POST /webhook/messages`.
+  evolution-rust uses authenticated `POST /webhooks/evolution/{instance_id}`
+  after warming `/api/*`
+- Cold start: spawn process to first `/health` 200
+- Artifact size: release binary vs `node` executable plus the baseline script
+
+### Cold start and footprint
+
+| Target | Cold start (ms) | Artifact bytes |
+|---|---:|---:|
+| evolution-rust | 25.08 | 8,262,344 |
+| Node baseline | 44.33 | 124,728,450 |
+
+### RSS scaling (KB)
+
+| Instances | Rust idle | Rust active | Node idle | Node active |
+|---:|---:|---:|---:|---:|
+| 1 | 9,500 | 9,660 | 48,388 | 48,920 |
+| 10 | 9,484 | 9,620 | 49,356 | 50,028 |
+| 50 | 9,880 | 10,012 | 50,016 | 55,980 |
+
+At 50 instances the Rust process active RSS is **10,012 KB** (~10.0 MB).
+
+### Request latency (ms)
+
+| Operation | Rust p50 | Rust p95 | Rust p99 | Node p50 | Node p95 | Node p99 |
+|---|---:|---:|---:|---:|---:|---:|
+| instance_status | 0.32 | 0.38 | 0.53 | 0.21 | 0.71 | 1.15 |
+| list_chats | 0.32 | 0.37 | 0.46 | 0.21 | 0.33 | 0.44 |
+| get_messages | 0.31 | 0.43 | 0.51 | 0.25 | 0.32 | 0.40 |
+| send_text | 0.48 | 0.63 | 0.64 | 0.22 | 0.30 | 0.37 |
+
+Rust p50 and p99 on these four operations stay under 1 ms in this run.
+
+### Inbound / write burst
+
+| Target | msgs/sec | CPU % | Peak RSS KB |
+|---|---:|---:|---:|
+| evolution-rust | 1,602.6 | 72.1 | 10,212 |
+| Node baseline | 3,432.1 | 85.8 | 57,552 |
+
+The Rust burst path authenticates HMAC and writes SQLite, which is why
+throughput is lower than the Node baseline's in-memory webhook handler
+while peak RSS stays near 10 MB.
+
+Remote Evolution API mode (`NODE_TARGET_URL`) still measures request
+latency and health. Process RSS, CPU, and cold start stay local-only
+because they need a PID on the bench machine.
+
+## Roadmap / planned extras
+
+These items are follow-on work. They are not implemented as finished
+product surfaces on `main`.
+
+- **Live WhatsApp soak testing and media parity for native `whatsapp-rust`.**
+  The native adapter already compiles behind `--features native-whatsapp-rust`.
+  Default native mode is an in-process simulated transport. Live mode
+  (`WHATSAPP_RUST_LIVE=1`) binds `whatsapp-rust` 0.9 sessions under
+  `WHATSAPP_RUST_STORE_DIR`. The `WhatsAppEngine` trait today covers
+  connection status, chats, text messages, text send, and pairing QR.
+  Image, audio, and document send/receive are not on that trait. Long-running
+  live soak tests against real WhatsApp accounts are still outstanding.
+- **Incoming-message automations and a plugin layer** on top of the
+  tenant-scoped HMAC webhook router. Today, accepted `messages.upsert`
+  events are stored, shown in the inbox, and fanned out to tenant
+  subscription URLs. There is no plugin registry, rule engine, or
+  automation runner on that path.
+
+## Persistence notes
+
+`Store::connect` enables foreign keys, a 5-second busy timeout,
+`synchronous = NORMAL`, a 16,000-page cache, and in-memory temp storage.
+File databases also enable WAL and a 64 MiB mmap. The pool size is 8 for
+files and 1 for in-memory SQLite. Migrations live in
+`crates/core/migrations/` and run automatically at startup.
+
+## Engine adapters
+
+`WhatsAppEngine` methods: `instance_status`, `list_chats`, `get_messages`,
+`send_text`, and `pairing_qr`.
+
+| Engine | Selection | Behavior |
+|---|---|---|
+| `MockEngine` | `WHATSAPP_ENGINE=mock` (default) | In-memory instances, chats, and messages |
+| `EvolutionAdapter` | `WHATSAPP_ENGINE=evolution` | Evolution API v2.3.7 REST: connection state, find chats, find messages, send text, connect/QR |
+| `WhatsappRustEngine` | `WHATSAPP_ENGINE=whatsapp-rust` | Simulated transport by default; live crate with the Cargo feature and `WHATSAPP_RUST_LIVE` |
+
+Callers pass the engine-native instance name only after the control plane
+has resolved ownership.
