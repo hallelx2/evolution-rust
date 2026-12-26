@@ -12,9 +12,9 @@ pluggable `WhatsAppEngine`. The default local engine is an in-memory mock.
 Production deployments typically proxy an existing Evolution API process, or
 compile the feature-flagged native `whatsapp-rust` 0.9 adapter.
 
-The committed benchmark artifact is an **8,262,344-byte** (~8.3 MB) release
-binary that already contains the eight-view Overseer SPA. Node is required
-only to rebuild `ui/`; the deployed process is the Rust binary plus SQLite.
+The PR #14 `./bench/run.sh` release binary is **8,865,864 bytes** (~8.5 MB)
+and already contains the eight-view Overseer SPA. Node is required only to
+rebuild `ui/`; the deployed process is the Rust binary plus SQLite.
 
 Workspace version is `0.1.0`. License metadata is MIT (`Cargo.toml`). The
 repository currently ships without a separate `LICENSE` file.
@@ -26,6 +26,25 @@ SQLite reads, HMAC verification, and small JSON responses. Rust keeps that
 hot path in one process: Tokio + Axum for HTTP, SQLx for SQLite WAL, and
 `rust-embed` for the SPA. The release profile uses thin LTO, one codegen
 unit, symbol stripping, and `panic = "abort"`.
+
+After PR #14 the hot path is:
+
+- Dedicated single-writer SQLite pool (one connection) plus a read-only WAL
+  reader pool (four connections) so authenticated reads do not contend with
+  writes.
+- Durable group-commit write coalescer for inbound webhook inserts and
+  audit-log appends. Callers return only after `COMMIT`. Idle single writes
+  take a direct writer-pool path with the same durability.
+- In-memory duplicate-webhook short-circuiting (`INBOUND_DEDUP_CAPACITY` =
+  4096). `UNIQUE(instance_id, provider_message_id)` remains the durable
+  source of truth.
+- Fast auth and instance caches keyed by raw `[u8; 32]` SHA-256 digests.
+  HMAC webhook checks decode the signature to 32 bytes and verify with
+  `Mac::verify_slice`.
+- Borrowed webhook JSON parsing (`WebhookEnvelope<'_>`) so the inbound
+  handler does not allocate owned copies of event and key fields.
+- Gzip-served embedded UI assets when the client sends
+  `Accept-Encoding: gzip`. Compressed bytes are cached in process.
 
 ```
                     +---------------------------+
@@ -56,12 +75,13 @@ unit, symbol stripping, and `panic = "abort"`.
                          WhatsAppEngine trait    |             | SQLite WAL
                                                  v             v
                     +-------------------+   +---------------------------+
-                    | EvolutionAdapter  |   | audit_logs (append-only)  |
-                    |  -> evolution-api |   | auth + webhook caches     |
-                    | MockEngine        |   +---------------------------+
-                    | WhatsappRustEngine|
-                    |  whatsapp-rust 0.9|
-                    +---------+---------+
+                    | EvolutionAdapter  |   | writer pool (1 conn)      |
+                    |  -> evolution-api |   | reader pool (4, read-only)|
+                    | MockEngine        |   | group-commit coalescer    |
+                    | WhatsappRustEngine|   | auth/instance/webhook     |
+                    |  whatsapp-rust 0.9|   | caches, inbound dedup     |
+                    +---------+---------+   | audit_logs (append-only)  |
+                                            +---------------------------+
                               |
                               v
                     WhatsApp numbers / instances
@@ -69,15 +89,18 @@ unit, symbol stripping, and `panic = "abort"`.
 
 Request flow:
 
-1. Operators open `/`. The binary serves the embedded SPA, then the SPA
-   calls `/api/*` with `Authorization: Bearer evr_…`.
+1. Operators open `/`. The binary serves the embedded SPA (gzip when the
+   client accepts it), then the SPA calls `/api/*` with
+   `Authorization: Bearer evr_…`.
 2. Agents POST JSON-RPC to `/mcp` on the origin, or to the Cloudflare Worker,
    which validates the bearer token against `GET {UPSTREAM_URL}/api/me` and
    forwards to `{UPSTREAM_URL}/mcp`.
 3. Handlers resolve `InstanceId` (or tenant/org IDs) against the caller's
    `AuthScope` before any engine call.
 4. Inbound Evolution events arrive at `POST /webhooks/evolution/{instance_id}`
-   and are authenticated with the per-instance webhook secret.
+   and are authenticated with the per-instance webhook secret. Duplicate
+   `provider_message_id` values can short-circuit from the in-memory ring
+   before a second SQLite insert.
 5. Approved campaign and calendar jobs are claimed by the in-process outbound
    worker, paced, and sent through `WhatsAppEngine`.
 
@@ -161,11 +184,15 @@ InstanceAgent tokens can read their instance and stage outbound drafts
 kill-switch, token issue/list/revoke, webhook rotation, and approval
 decisions require Overseer or TenantAdmin (`AuthScope::can_administer`).
 
-Auth resolution hashes the presented bearer token and looks it up in an
-in-memory cache (`AUTH_CACHE_CAPACITY` = 4096). Revoking a token writes
-`revoked_at` and evicts that hash immediately, so the next request is
-unauthorized. Per-instance webhook auth uses a second in-memory cache that
-is invalidated on secret rotation.
+Auth resolution hashes the presented bearer token to a raw `[u8; 32]`
+SHA-256 digest and looks it up in an in-memory cache
+(`AUTH_CACHE_CAPACITY` = 4096). Persistence still stores the hex digest.
+Revoking a token writes `revoked_at` and evicts that hash immediately, so
+the next request is unauthorized. Per-instance webhook auth uses a second
+in-memory cache that is invalidated on secret rotation. Instance records
+used on the hot path are cached the same way; a cache hit still enforces
+`AuthScope` before returning. HMAC verification decodes the presented
+signature into 32 bytes and checks it with `Mac::verify_slice`.
 
 Every repository query takes `AuthScope`. Cross-tenant instance IDs return
 forbidden. Mutating API calls append an `audit_logs` row. Outcomes are
@@ -442,6 +469,8 @@ The SPA is compiled from `ui/` and served from `/` plus client routes
 
 `ui/dist` is committed so `cargo build -p evolution-server` can embed the
 SPA without a Node rebuild. Rebuild the UI after changing `ui/src`.
+When the browser sends `Accept-Encoding: gzip`, the server gzip-compresses
+embedded assets and reuses the compressed bytes from an in-process cache.
 
 ## Quickstart and deployment
 
@@ -590,7 +619,8 @@ cargo test -p evolution-core --features native-whatsapp-rust
 ```
 
 `cargo test --workspace` does not rebuild `ui/`; keep `ui/dist/index.html`
-present (`crates/server/build.rs` panics if it is missing).
+present (`crates/server/build.rs` panics if it is missing). The PR #14
+workspace run reported **85** passing tests.
 
 ```bash
 ./bench/run.sh
@@ -682,9 +712,11 @@ Error bodies are `{ "error": "<code>", "message": "<text>" }` with codes
 | `POST` | `/api/bootstrap` | Empty-database init |
 
 Inbound handler behavior: authenticate the instance, ignore events other
-than `messages.upsert` / `messages_upsert`, insert unique
-`(instance_id, provider_message_id)` rows, then POST a normalized
-`messages.upsert` payload to each tenant subscription (up to 3 attempts).
+than `messages.upsert` / `messages_upsert`, parse the JSON with borrowed
+string fields, short-circuit duplicates from the in-memory ring when
+possible, insert unique `(instance_id, provider_message_id)` rows through
+the durable write coalescer, then POST a normalized `messages.upsert`
+payload to each tenant subscription (up to 3 attempts).
 
 ### Audit
 
@@ -701,8 +733,10 @@ than `messages.upsert` / `messages_upsert`, insert unique
 
 ## Measured performance benchmarks
 
-Numbers below are copied from `bench/results/latest.md` (generated
-`2026-12-26T14:40:26Z`). Reproduce with `./bench/run.sh`.
+These figures are the PR #14 `./bench/run.sh` measurements. After numbers
+match the committed `bench/results/latest.md` (generated
+`2026-12-26T17:15:50Z`). Before numbers are the same harness on `main` at
+`fce31c06`. Reproduce with `./bench/run.sh`.
 
 Methodology from that report:
 
@@ -718,44 +752,72 @@ Methodology from that report:
 - Cold start: spawn process to first `/health` 200
 - Artifact size: release binary vs `node` executable plus the baseline script
 
+### Before (`fce31c06`) vs after PR #14 vs Node baseline
+
+| Metric | Before (`fce31c06`) | After PR #14 | Node baseline |
+|---|---:|---:|---:|
+| Binary size (bytes) | 8,666,600 | 8,865,864 | 124,728,450 |
+| Cold start (ms) | 22.54 | 19.12 | 45.57 |
+| RSS 1 idle / active (KB) | 10,052 / 10,280 | 10,240 / 10,368 | 48,264 / 48,792 |
+| RSS 10 idle / active (KB) | 10,104 / 10,304 | 10,264 / 10,456 | 49,224 / 49,900 |
+| RSS 50 idle / active (KB) | 10,600 / 10,792 | 10,616 / 10,812 | 49,904 / 55,816 |
+| `instance_status` p50 / p95 / p99 (ms) | 0.46 / 0.66 / 0.81 | 0.19 / 0.22 / 0.28 | 0.28 / 0.84 / 1.38 |
+| `list_chats` p50 / p95 / p99 (ms) | 0.48 / 0.58 / 0.62 | 0.19 / 0.22 / 0.31 | 0.38 / 0.55 / 0.70 |
+| `get_messages` p50 / p95 / p99 (ms) | 0.33 / 0.44 / 0.47 | 0.20 / 0.23 / 0.26 | 0.40 / 0.62 / 0.64 |
+| `send_text` p50 / p95 / p99 (ms) | 0.60 / 0.75 / 0.77 | 0.41 / 0.49 / 0.59 | 0.29 / 0.52 / 0.64 |
+| Burst msgs/sec | 1,449.2 | 2,427.5 | 2,649.1 |
+| Burst CPU % | 79.7 | 72.8 | 79.5 |
+| Burst peak RSS (KB) | 10,488 | 11,236 | 57,816 |
+
+Read p50 speedups versus `fce31c06`: `instance_status` 2.4x, `list_chats`
+2.5x, `get_messages` 1.7x. Burst throughput rose 67.5% (1,449.2 → 2,427.5
+msgs/sec).
+
 ### Cold start and footprint
 
 | Target | Cold start (ms) | Artifact bytes |
 |---|---:|---:|
-| evolution-rust | 25.08 | 8,262,344 |
-| Node baseline | 44.33 | 124,728,450 |
+| evolution-rust | 19.12 | 8,865,864 |
+| Node baseline | 45.57 | 124,728,450 |
+
+The Rust release binary is ~8.5 MB versus the Node baseline artifact at
+124.7 MB. Cold start fell from 22.54 ms on `fce31c06` to 19.12 ms.
 
 ### RSS scaling (KB)
 
 | Instances | Rust idle | Rust active | Node idle | Node active |
 |---:|---:|---:|---:|---:|
-| 1 | 9,500 | 9,660 | 48,388 | 48,920 |
-| 10 | 9,484 | 9,620 | 49,356 | 50,028 |
-| 50 | 9,880 | 10,012 | 50,016 | 55,980 |
+| 1 | 10,240 | 10,368 | 48,264 | 48,792 |
+| 10 | 10,264 | 10,456 | 49,224 | 49,900 |
+| 50 | 10,616 | 10,812 | 49,904 | 55,816 |
 
-At 50 instances the Rust process active RSS is **10,012 KB** (~10.0 MB).
+At 50 instances the Rust process active RSS is **10,812 KB** (~10.6 MB),
+versus Node **55,816 KB**.
 
 ### Request latency (ms)
 
 | Operation | Rust p50 | Rust p95 | Rust p99 | Node p50 | Node p95 | Node p99 |
 |---|---:|---:|---:|---:|---:|---:|
-| instance_status | 0.32 | 0.38 | 0.53 | 0.21 | 0.71 | 1.15 |
-| list_chats | 0.32 | 0.37 | 0.46 | 0.21 | 0.33 | 0.44 |
-| get_messages | 0.31 | 0.43 | 0.51 | 0.25 | 0.32 | 0.40 |
-| send_text | 0.48 | 0.63 | 0.64 | 0.22 | 0.30 | 0.37 |
+| instance_status | 0.19 | 0.22 | 0.28 | 0.28 | 0.84 | 1.38 |
+| list_chats | 0.19 | 0.22 | 0.31 | 0.38 | 0.55 | 0.70 |
+| get_messages | 0.20 | 0.23 | 0.26 | 0.40 | 0.62 | 0.64 |
+| send_text | 0.41 | 0.49 | 0.59 | 0.29 | 0.52 | 0.64 |
 
-Rust p50 and p99 on these four operations stay under 1 ms in this run.
+Rust p50 and p99 on these four operations stay under 1 ms. `send_text`
+writes SQLite; the Node baseline send path is in-memory, so Node p50 is
+lower on that one operation.
 
 ### Inbound / write burst
 
 | Target | msgs/sec | CPU % | Peak RSS KB |
 |---|---:|---:|---:|
-| evolution-rust | 1,602.6 | 72.1 | 10,212 |
-| Node baseline | 3,432.1 | 85.8 | 57,552 |
+| evolution-rust | 2,427.5 | 72.8 | 11,236 |
+| Node baseline | 2,649.1 | 79.5 | 57,816 |
 
-The Rust burst path authenticates HMAC and writes SQLite, which is why
-throughput is lower than the Node baseline's in-memory webhook handler
-while peak RSS stays near 10 MB.
+The Rust burst path authenticates HMAC and durably writes SQLite. After
+PR #14 it reaches 2,427.5 msgs/sec (+67.5% versus `fce31c06`) at 72.8% CPU
+and 11,236 KB peak RSS. The Node baseline in-memory webhook handler
+records 2,649.1 msgs/sec at 79.5% CPU and 57,816 KB peak RSS.
 
 Remote Evolution API mode (`NODE_TARGET_URL`) still measures request
 latency and health. Process RSS, CPU, and cold start stay local-only
@@ -782,11 +844,19 @@ product surfaces on `main`.
 
 ## Persistence notes
 
-`Store::connect` enables foreign keys, a 5-second busy timeout,
-`synchronous = NORMAL`, a 16,000-page cache, and in-memory temp storage.
-File databases also enable WAL and a 64 MiB mmap. The pool size is 8 for
-files and 1 for in-memory SQLite. Migrations live in
-`crates/core/migrations/` and run automatically at startup.
+`Store::connect` opens a dedicated single-writer SQLite pool (one
+connection) and a read-only WAL reader pool (four connections). File
+databases enable WAL, foreign keys, a 5-second busy timeout,
+`synchronous = NORMAL`, an 8,000-page cache, in-memory temp storage, and a
+32 MiB mmap. In-memory SQLite shares the writer pool because private
+`:memory:` databases are per-connection. Inbound webhook inserts and
+audit-log appends go through a durable group-commit write coalescer:
+callers wait until `COMMIT`. Idle single writes take a direct writer-pool
+path with the same durability. Duplicate inbound webhooks can short-circuit
+from an in-memory ring (`INBOUND_DEDUP_CAPACITY` = 4096);
+`UNIQUE(instance_id, provider_message_id)` remains the durable source of
+truth. Migrations live in `crates/core/migrations/` and run automatically
+at startup.
 
 ## Engine adapters
 
