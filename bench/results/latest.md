@@ -1,6 +1,6 @@
 # evolution-rust vs Node Evolution API
 
-Generated: `2026-12-26T14:40:26Z`
+Generated: `2026-12-26T17:15:50Z`
 
 ## Methodology
 
@@ -16,30 +16,30 @@ Generated: `2026-12-26T14:40:26Z`
 
 | Target | Cold start (ms) | Artifact bytes |
 |---|---:|---:|
-| evolution-rust | 25.08 | 8262344 |
-| Node baseline | 44.33 | 124728450 |
+| evolution-rust | 19.12 | 8865864 |
+| Node baseline | 45.57 | 124728450 |
 
 ## RSS scaling (KB)
 
 | Instances | Rust idle | Rust active | Node idle | Node active |
 |---:|---:|---:|---:|---:|
-| 1 | 9500 | 9660 | 48388 | 48920 |
-| 10 | 9484 | 9620 | 49356 | 50028 |
-| 50 | 9880 | 10012 | 50016 | 55980 |
+| 1 | 10240 | 10368 | 48264 | 48792 |
+| 10 | 10264 | 10456 | 49224 | 49900 |
+| 50 | 10616 | 10812 | 49904 | 55816 |
 
 ## Request latency (ms)
 
 | Operation | Rust p50 | Rust p95 | Rust p99 | Node p50 | Node p95 | Node p99 |
 |---|---:|---:|---:|---:|---:|---:|
-| instance_status | 0.32 | 0.38 | 0.53 | 0.21 | 0.71 | 1.15 |
-| list_chats | 0.32 | 0.37 | 0.46 | 0.21 | 0.33 | 0.44 |
-| get_messages | 0.31 | 0.43 | 0.51 | 0.25 | 0.32 | 0.40 |
-| send_text | 0.48 | 0.63 | 0.64 | 0.22 | 0.30 | 0.37 |
+| instance_status | 0.19 | 0.22 | 0.28 | 0.28 | 0.84 | 1.38 |
+| list_chats | 0.19 | 0.22 | 0.31 | 0.38 | 0.55 | 0.70 |
+| get_messages | 0.20 | 0.23 | 0.26 | 0.40 | 0.62 | 0.64 |
+| send_text | 0.41 | 0.49 | 0.59 | 0.29 | 0.52 | 0.64 |
 
 ## Inbound / write burst
 
 | Target | msgs/sec | CPU % | Peak RSS KB |
 |---|---:|---:|---:|
-| evolution-rust | 1602.6 | 72.1 | 10212 |
-| Node baseline | 3432.1 | 85.8 | 57552 |
+| evolution-rust | 2427.5 | 72.8 | 11236 |
+| Node baseline | 2649.1 | 79.5 | 57816 |
 

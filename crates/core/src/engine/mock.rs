@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use tokio::sync::Mutex;
+use parking_lot::Mutex;
 
 use super::{
     Chat, EngineError, InstanceStatus, Message, PairingQr, SendTextRequest, SentMessage,
@@ -29,7 +29,7 @@ impl MockEngine {
     }
 
     pub async fn seed_instance(&self, instance_name: &str, state: &str) {
-        let mut guard = self.inner.lock().await;
+        let mut guard = self.inner.lock();
         guard.insert(
             instance_name.to_string(),
             InstanceData {
@@ -42,7 +42,7 @@ impl MockEngine {
     }
 
     pub async fn seed_chat(&self, instance_name: &str, chat: Chat) {
-        let mut guard = self.inner.lock().await;
+        let mut guard = self.inner.lock();
         let entry = guard.entry(instance_name.to_string()).or_default();
         if entry.state.is_empty() {
             entry.state = "open".to_string();
@@ -52,7 +52,7 @@ impl MockEngine {
     }
 
     pub async fn seed_message(&self, instance_name: &str, message: Message) {
-        let mut guard = self.inner.lock().await;
+        let mut guard = self.inner.lock();
         let entry = guard.entry(instance_name.to_string()).or_default();
         if entry.state.is_empty() {
             entry.state = "open".to_string();
@@ -65,13 +65,13 @@ impl MockEngine {
     }
 
     pub async fn set_instance_state(&self, instance_name: &str, state: &str) {
-        let mut guard = self.inner.lock().await;
+        let mut guard = self.inner.lock();
         let entry = guard.entry(instance_name.to_string()).or_default();
         entry.state = state.to_string();
     }
 
     pub async fn set_send_failure(&self, instance_name: &str, fail: bool) {
-        let mut guard = self.inner.lock().await;
+        let mut guard = self.inner.lock();
         let entry = guard.entry(instance_name.to_string()).or_default();
         if entry.state.is_empty() {
             entry.state = "open".to_string();
@@ -80,7 +80,7 @@ impl MockEngine {
     }
 
     pub async fn outbound_messages(&self, instance_name: &str) -> Vec<Message> {
-        let guard = self.inner.lock().await;
+        let guard = self.inner.lock();
         guard
             .get(instance_name)
             .map(|data| {
@@ -98,7 +98,7 @@ impl MockEngine {
 #[async_trait]
 impl WhatsAppEngine for MockEngine {
     async fn instance_status(&self, instance_name: &str) -> Result<InstanceStatus, EngineError> {
-        let guard = self.inner.lock().await;
+        let guard = self.inner.lock();
         let data = guard
             .get(instance_name)
             .ok_or_else(|| EngineError::UnknownInstance(instance_name.to_string()))?;
@@ -109,7 +109,7 @@ impl WhatsAppEngine for MockEngine {
     }
 
     async fn list_chats(&self, instance_name: &str) -> Result<Vec<Chat>, EngineError> {
-        let guard = self.inner.lock().await;
+        let guard = self.inner.lock();
         let data = guard
             .get(instance_name)
             .ok_or_else(|| EngineError::UnknownInstance(instance_name.to_string()))?;
@@ -121,7 +121,7 @@ impl WhatsAppEngine for MockEngine {
         instance_name: &str,
         chat_id: &str,
     ) -> Result<Vec<Message>, EngineError> {
-        let guard = self.inner.lock().await;
+        let guard = self.inner.lock();
         let data = guard
             .get(instance_name)
             .ok_or_else(|| EngineError::UnknownInstance(instance_name.to_string()))?;
@@ -133,7 +133,7 @@ impl WhatsAppEngine for MockEngine {
         instance_name: &str,
         request: SendTextRequest,
     ) -> Result<SentMessage, EngineError> {
-        let mut guard = self.inner.lock().await;
+        let mut guard = self.inner.lock();
         let data = guard
             .get_mut(instance_name)
             .ok_or_else(|| EngineError::UnknownInstance(instance_name.to_string()))?;

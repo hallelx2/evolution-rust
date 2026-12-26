@@ -57,10 +57,11 @@ async fn receive_evolution_webhook(
         return Err(webhook_unauthorized());
     }
 
-    let payload: Value = serde_json::from_slice(&body)
+    let payload_json = std::str::from_utf8(&body)
         .map_err(|_| ApiError::bad_request("webhook body must be JSON"))?;
-    let payload_json = std::str::from_utf8(&body).ok().map(str::to_string);
-    if !is_messages_upsert(&payload) {
+    let payload: WebhookEnvelope<'_> = serde_json::from_str(payload_json)
+        .map_err(|_| ApiError::bad_request("webhook body must be JSON"))?;
+    if !is_messages_upsert(payload.event) {
         return Ok((
             StatusCode::OK,
             Json(WebhookAck {
@@ -73,10 +74,13 @@ async fn receive_evolution_webhook(
 
     let mut inserted = 0usize;
     let mut duplicates = 0usize;
-    for item in upsert_items(&payload) {
-        let Some(normalized) =
-            normalize_upsert(&auth.instance, item, &payload, payload_json.clone())
-        else {
+    for item in payload.upsert_items() {
+        let Some(normalized) = normalize_upsert(
+            &auth.instance,
+            item,
+            Value::Null,
+            Some(payload_json.to_string()),
+        ) else {
             continue;
         };
         let result = state.store.insert_inbound_message(normalized).await?;
@@ -288,6 +292,9 @@ async fn dispatch_to_subscribers(state: &AppState, message: &InboundMessage) -> 
         .store
         .list_subscriptions_for_tenant(message.tenant_id)
         .await?;
+    if subscriptions.is_empty() {
+        return Ok(());
+    }
     let event = normalized_event(message);
     for subscription in subscriptions {
         let mut delivery = state
@@ -388,12 +395,12 @@ fn verify_webhook_auth(secret: &str, headers: &HeaderMap, body: &[u8]) -> bool {
         }
     }
     if let Some(signature) = header_signature(headers) {
-        return verify_hmac(secret, body, &signature);
+        return verify_hmac(secret, body, signature);
     }
     false
 }
 
-fn header_secret(headers: &HeaderMap) -> Option<String> {
+fn header_secret(headers: &HeaderMap) -> Option<&str> {
     for name in [
         "x-webhook-secret",
         "x-evolution-secret",
@@ -402,14 +409,14 @@ fn header_secret(headers: &HeaderMap) -> Option<String> {
         if let Some(value) = headers.get(name).and_then(|item| item.to_str().ok()) {
             let trimmed = value.trim();
             if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
+                return Some(trimmed);
             }
         }
     }
     None
 }
 
-fn header_signature(headers: &HeaderMap) -> Option<String> {
+fn header_signature(headers: &HeaderMap) -> Option<&str> {
     for name in [
         "x-hub-signature-256",
         "x-webhook-signature",
@@ -418,7 +425,7 @@ fn header_signature(headers: &HeaderMap) -> Option<String> {
         if let Some(value) = headers.get(name).and_then(|item| item.to_str().ok()) {
             let trimmed = value.trim();
             if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
+                return Some(trimmed);
             }
         }
     }
@@ -430,9 +437,10 @@ fn verify_hmac(secret: &str, body: &[u8], signature: &str) -> bool {
         .strip_prefix("sha256=")
         .or_else(|| signature.strip_prefix("SHA256="))
         .unwrap_or(signature);
-    let Ok(expected) = hex::decode(hex_sig) else {
+    let mut expected = [0u8; 32];
+    if hex_sig.len() != 64 || hex::decode_to_slice(hex_sig, &mut expected).is_err() {
         return false;
-    };
+    }
     let Ok(mut mac) = HmacSha256::new_from_slice(secret.as_bytes()) else {
         return false;
     };
@@ -447,84 +455,154 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     bool::from(left.ct_eq(right))
 }
 
-fn is_messages_upsert(payload: &Value) -> bool {
-    let event = payload
-        .get("event")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-        .replace(['.', '-'], "_");
-    event == "messages_upsert"
+#[derive(Deserialize)]
+struct WebhookEnvelope<'a> {
+    #[serde(borrow)]
+    event: Option<&'a str>,
+    #[serde(borrow)]
+    data: Option<WebhookData<'a>>,
+    #[serde(flatten)]
+    item: WebhookItem<'a>,
 }
 
-fn upsert_items(payload: &Value) -> Vec<&Value> {
-    match payload.get("data") {
-        Some(Value::Array(items)) => items.iter().collect(),
-        Some(item) => vec![item],
-        None => vec![payload],
+#[derive(Deserialize)]
+#[serde(untagged, bound(deserialize = "'de: 'a"))]
+enum WebhookData<'a> {
+    Many(Vec<WebhookItem<'a>>),
+    One(Box<WebhookItem<'a>>),
+}
+
+#[derive(Default, Deserialize)]
+#[serde(bound(deserialize = "'de: 'a"))]
+struct WebhookItem<'a> {
+    #[serde(borrow)]
+    key: Option<WebhookKey<'a>>,
+    #[serde(borrow)]
+    id: Option<&'a str>,
+    #[serde(borrow)]
+    chat_id: Option<&'a str>,
+    #[serde(rename = "remoteJid", borrow)]
+    remote_jid: Option<&'a str>,
+    #[serde(rename = "fromMe")]
+    from_me_camel: Option<bool>,
+    from_me: Option<bool>,
+    #[serde(rename = "pushName", borrow)]
+    push_name: Option<&'a str>,
+    #[serde(borrow)]
+    message: Option<WebhookMessage<'a>>,
+    #[serde(borrow)]
+    text: Option<&'a str>,
+    #[serde(rename = "messageTimestamp")]
+    message_timestamp_camel: Option<i64>,
+    timestamp: Option<i64>,
+    #[serde(borrow)]
+    conversation: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+#[serde(bound(deserialize = "'de: 'a"))]
+struct WebhookKey<'a> {
+    #[serde(borrow)]
+    id: Option<&'a str>,
+    #[serde(rename = "remoteJid", borrow)]
+    remote_jid: Option<&'a str>,
+    #[serde(rename = "fromMe")]
+    from_me: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(bound(deserialize = "'de: 'a"))]
+struct WebhookMessage<'a> {
+    #[serde(borrow)]
+    conversation: Option<&'a str>,
+    #[serde(rename = "extendedTextMessage", borrow)]
+    extended_text_message: Option<ExtendedText<'a>>,
+    #[serde(borrow)]
+    text: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+#[serde(bound(deserialize = "'de: 'a"))]
+struct ExtendedText<'a> {
+    #[serde(borrow)]
+    text: Option<&'a str>,
+}
+
+impl<'a> WebhookEnvelope<'a> {
+    fn upsert_items(&'a self) -> Vec<&'a WebhookItem<'a>> {
+        match &self.data {
+            Some(WebhookData::Many(items)) => items.iter().collect(),
+            Some(WebhookData::One(item)) => vec![item.as_ref()],
+            None => vec![&self.item],
+        }
     }
+}
+
+fn is_messages_upsert(event: Option<&str>) -> bool {
+    let event = event.unwrap_or_default();
+    let mut normalized = String::with_capacity(event.len());
+    for ch in event.chars() {
+        match ch {
+            '.' | '-' => normalized.push('_'),
+            _ => normalized.push(ch.to_ascii_lowercase()),
+        }
+    }
+    normalized == "messages_upsert"
 }
 
 fn normalize_upsert(
     instance: &evolution_core::WhatsAppInstance,
-    item: &Value,
-    envelope: &Value,
+    item: &WebhookItem<'_>,
+    envelope: Value,
     payload_json: Option<String>,
 ) -> Option<NewInboundMessage> {
-    let key = item.get("key").unwrap_or(item);
-    let provider_message_id = key
-        .get("id")
-        .or_else(|| item.get("id"))
-        .and_then(Value::as_str)?
-        .to_string();
+    let key = item.key.as_ref();
+    let provider_message_id = key.and_then(|key| key.id).or(item.id)?.to_string();
     if provider_message_id.trim().is_empty() {
         return None;
     }
     let chat_id = key
-        .get("remoteJid")
-        .or_else(|| item.get("chat_id"))
-        .or_else(|| item.get("remoteJid"))
-        .and_then(Value::as_str)
+        .and_then(|key| key.remote_jid)
+        .or(item.chat_id)
+        .or(item.remote_jid)
         .unwrap_or("unknown")
         .to_string();
     let from_me = key
-        .get("fromMe")
-        .or_else(|| item.get("from_me"))
-        .and_then(Value::as_bool)
+        .and_then(|key| key.from_me)
+        .or(item.from_me_camel)
+        .or(item.from_me)
         .unwrap_or(false);
     let text = extract_text(item);
-    let timestamp = item
-        .get("messageTimestamp")
-        .or_else(|| item.get("timestamp"))
-        .and_then(Value::as_i64);
+    let timestamp = item.message_timestamp_camel.or(item.timestamp);
     Some(NewInboundMessage {
         instance: instance.clone(),
         provider_message_id,
         chat_id,
         from_me,
-        push_name: item
-            .get("pushName")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
+        push_name: item.push_name.map(ToOwned::to_owned),
         text,
         message_timestamp: timestamp,
-        payload: envelope.clone(),
+        payload: envelope,
         payload_json,
     })
 }
 
-fn extract_text(item: &Value) -> Option<String> {
-    let message = item.get("message").unwrap_or(item);
-    message
-        .get("conversation")
-        .and_then(Value::as_str)
-        .or_else(|| {
+fn extract_text(item: &WebhookItem<'_>) -> Option<String> {
+    item.message
+        .as_ref()
+        .and_then(|message| {
             message
-                .get("extendedTextMessage")
-                .and_then(|ext| ext.get("text"))
-                .and_then(Value::as_str)
+                .conversation
+                .or_else(|| {
+                    message
+                        .extended_text_message
+                        .as_ref()
+                        .and_then(|ext| ext.text)
+                })
+                .or(message.text)
         })
-        .or_else(|| item.get("text").and_then(Value::as_str))
+        .or(item.conversation)
+        .or(item.text)
         .map(ToOwned::to_owned)
 }
 

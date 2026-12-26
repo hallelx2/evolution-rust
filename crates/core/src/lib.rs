@@ -3,6 +3,8 @@
 pub mod anti_ban;
 pub mod auth;
 pub mod calendar;
+mod coalesce;
+mod db;
 pub mod engine;
 pub mod error;
 pub mod ids;
@@ -17,7 +19,7 @@ pub use anti_ban::{
     normalize_content, render_spintax, typing_delay, BurstRestConfig, BurstRestState, PaceDecision,
     PatternMatchConfig, PatternVerdict, RecentSend,
 };
-pub use auth::{generate_token, hash_token};
+pub use auth::{generate_token, hash_token, hash_token_bytes};
 pub use calendar::{CalendarSlot, CalendarSlotStatus, PlanSlotInput};
 pub use engine::{
     select_engine_from_env, Chat, EngineError, EngineKind, EngineSelection, EvolutionAdapter,

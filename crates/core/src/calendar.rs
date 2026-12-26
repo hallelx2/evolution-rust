@@ -161,7 +161,7 @@ impl Store {
              FROM content_calendar_slots WHERE id = ?",
         )
         .bind(slot_id.to_string())
-        .fetch_optional(self.pool())
+        .fetch_optional(self.reader())
         .await?
         .ok_or(CoreError::NotFound)?;
         let slot = slot_from_row(&row)?;
@@ -206,7 +206,7 @@ impl Store {
                 )
                 .bind(organization_id.to_string())
                 .bind(tenant_id.to_string())
-                .fetch_all(self.pool())
+                .fetch_all(self.reader())
                 .await?
             }
             (AuthScope::Overseer { organization_id }, Some(tenant_id)) => {
@@ -219,7 +219,7 @@ impl Store {
                 )
                 .bind(organization_id.to_string())
                 .bind(tenant_id.to_string())
-                .fetch_all(self.pool())
+                .fetch_all(self.reader())
                 .await?
             }
             (AuthScope::Overseer { organization_id }, None) => {
@@ -231,7 +231,7 @@ impl Store {
                      ORDER BY scheduled_at",
                 )
                 .bind(organization_id.to_string())
-                .fetch_all(self.pool())
+                .fetch_all(self.reader())
                 .await?
             }
         };
@@ -482,7 +482,7 @@ impl Store {
         )
         .bind(tenant_id.to_string())
         .bind(slot_id.to_string())
-        .fetch_all(self.pool())
+        .fetch_all(self.reader())
         .await?;
         rows.iter().map(job_from_row).collect()
     }

@@ -107,7 +107,7 @@ impl Store {
             "SELECT id, organization_id, tenant_id, name, engine_name, engine_kind, status, created_at
              FROM whatsapp_instances ORDER BY created_at",
         )
-        .fetch_all(self.pool())
+        .fetch_all(self.reader())
         .await?;
         rows.iter()
             .map(|row| {
@@ -131,7 +131,7 @@ impl Store {
     pub async fn webhook_instance_auth(
         &self,
         instance_id: InstanceId,
-    ) -> Result<WebhookInstanceAuth> {
+    ) -> Result<std::sync::Arc<WebhookInstanceAuth>> {
         if let Some(cached) = self.cached_webhook_auth(instance_id) {
             return Ok(cached);
         }
@@ -143,7 +143,7 @@ impl Store {
              WHERE i.id = ?",
         )
         .bind(instance_id.to_string())
-        .fetch_optional(self.pool())
+        .fetch_optional(self.reader())
         .await?
         .ok_or(CoreError::NotFound)?;
         let instance = WhatsAppInstance {
@@ -161,14 +161,17 @@ impl Store {
         let secret: Option<String> = row.try_get("secret")?;
         let previous_secret: Option<String> = row.try_get("previous_secret")?;
         let previous_expires_raw: Option<String> = row.try_get("previous_secret_expires_at")?;
+        self.cache_instance(instance.clone());
         let auth = WebhookInstanceAuth {
             instance,
             secret,
             previous_secret,
             previous_secret_expires_at: previous_expires_raw.map(parse_time).transpose()?,
         };
-        self.cache_webhook_auth(instance_id, auth.clone());
-        Ok(auth)
+        self.cache_webhook_auth(instance_id, auth);
+        Ok(self
+            .cached_webhook_auth(instance_id)
+            .expect("webhook auth was just cached"))
     }
 
     pub async fn rotate_webhook_secret(
@@ -195,7 +198,7 @@ impl Store {
         let existing: Option<String> =
             sqlx::query_scalar("SELECT secret FROM instance_webhook_secrets WHERE instance_id = ?")
                 .bind(instance.id.to_string())
-                .fetch_optional(self.pool())
+                .fetch_optional(self.reader())
                 .await?;
         let grace = if existing.is_some() {
             grace_hours.unwrap_or(24)
@@ -227,7 +230,7 @@ impl Store {
         .bind(previous_expires)
         .execute(self.pool())
         .await?;
-        self.invalidate_webhook_auth(instance.id);
+        self.invalidate_instance(instance.id);
         Ok((instance, secret))
     }
 
@@ -252,7 +255,7 @@ impl Store {
         .bind(&now)
         .execute(self.pool())
         .await?;
-        self.invalidate_webhook_auth(instance_id);
+        self.invalidate_instance(instance_id);
         Ok(())
     }
 
@@ -260,64 +263,20 @@ impl Store {
         &self,
         incoming: NewInboundMessage,
     ) -> Result<InsertInboundResult> {
-        let id = InboundMessageId::new();
-        let created_at = Utc::now();
-        let result = sqlx::query(
-            "INSERT INTO inbound_messages
-             (id, organization_id, tenant_id, instance_id, provider_message_id, chat_id,
-              from_me, push_name, text, message_timestamp, payload, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(instance_id, provider_message_id) DO NOTHING",
-        )
-        .bind(id.to_string())
-        .bind(incoming.instance.organization_id.to_string())
-        .bind(incoming.instance.tenant_id.to_string())
-        .bind(incoming.instance.id.to_string())
-        .bind(&incoming.provider_message_id)
-        .bind(&incoming.chat_id)
-        .bind(if incoming.from_me { 1 } else { 0 })
-        .bind(&incoming.push_name)
-        .bind(&incoming.text)
-        .bind(incoming.message_timestamp)
-        .bind(incoming.payload_json.clone().unwrap_or_else(|| {
-            serde_json::to_string(&incoming.payload).unwrap_or_else(|_| "{}".into())
-        }))
-        .bind(created_at.to_rfc3339())
-        .execute(self.pool())
-        .await?;
-
-        if result.rows_affected() == 0 {
-            let existing = self
-                .get_inbound_by_provider(incoming.instance.id, &incoming.provider_message_id)
-                .await?;
+        if let Some(existing) =
+            self.cached_inbound_message(incoming.instance.id, &incoming.provider_message_id)
+        {
             return Ok(InsertInboundResult {
                 message: existing,
                 inserted: false,
             });
         }
-
-        Ok(InsertInboundResult {
-            message: InboundMessage {
-                id,
-                organization_id: incoming.instance.organization_id,
-                tenant_id: incoming.instance.tenant_id,
-                instance_id: incoming.instance.id,
-                provider_message_id: incoming.provider_message_id,
-                chat_id: incoming.chat_id,
-                from_me: incoming.from_me,
-                push_name: incoming.push_name,
-                text: incoming.text,
-                message_timestamp: incoming.message_timestamp,
-                payload: incoming.payload,
-                created_at,
-            },
-            inserted: true,
-        })
+        self.enqueue_inbound(incoming).await
     }
 
     pub async fn count_inbound_messages(&self) -> Result<i64> {
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM inbound_messages")
-            .fetch_one(self.pool())
+            .fetch_one(self.reader())
             .await?;
         Ok(count)
     }
@@ -361,7 +320,7 @@ impl Store {
                     .bind(organization_id.to_string())
                     .bind(tenant_id.to_string())
                     .bind(instance_id.to_string())
-                    .fetch_all(self.pool())
+                    .fetch_all(self.reader())
                     .await?
                 } else {
                     sqlx::query(
@@ -371,7 +330,7 @@ impl Store {
                     )
                     .bind(organization_id.to_string())
                     .bind(tenant_id.to_string())
-                    .fetch_all(self.pool())
+                    .fetch_all(self.reader())
                     .await?
                 }
             }
@@ -386,7 +345,7 @@ impl Store {
                         .bind(organization_id.to_string())
                         .bind(tenant_id.to_string())
                         .bind(instance_id.to_string())
-                        .fetch_all(self.pool())
+                        .fetch_all(self.reader())
                         .await?
                     }
                     (Some(tenant_id), None) => {
@@ -397,7 +356,7 @@ impl Store {
                         )
                         .bind(organization_id.to_string())
                         .bind(tenant_id.to_string())
-                        .fetch_all(self.pool())
+                        .fetch_all(self.reader())
                         .await?
                     }
                     (None, Some(instance_id)) => {
@@ -408,7 +367,7 @@ impl Store {
                         )
                         .bind(organization_id.to_string())
                         .bind(instance_id.to_string())
-                        .fetch_all(self.pool())
+                        .fetch_all(self.reader())
                         .await?
                     }
                     (None, None) => {
@@ -418,7 +377,7 @@ impl Store {
                              ORDER BY created_at DESC",
                         )
                         .bind(organization_id.to_string())
-                        .fetch_all(self.pool())
+                        .fetch_all(self.reader())
                         .await?
                     }
                 }
@@ -467,7 +426,10 @@ impl Store {
         .execute(self.pool())
         .await
         {
-            Ok(_) => Ok(subscription),
+            Ok(_) => {
+                self.invalidate_subscriptions(subscription.tenant_id);
+                Ok(subscription)
+            }
             Err(err) if is_unique_violation(&err) => Err(CoreError::Conflict(
                 "webhook url is already registered for this tenant".into(),
             )),
@@ -507,7 +469,7 @@ impl Store {
                 )
                 .bind(organization_id.to_string())
                 .bind(tenant_id.to_string())
-                .fetch_all(self.pool())
+                .fetch_all(self.reader())
                 .await?
             }
             (AuthScope::Overseer { organization_id }, Some(tenant_id)) => {
@@ -519,7 +481,7 @@ impl Store {
                 )
                 .bind(organization_id.to_string())
                 .bind(tenant_id.to_string())
-                .fetch_all(self.pool())
+                .fetch_all(self.reader())
                 .await?
             }
             (AuthScope::Overseer { organization_id }, None) => {
@@ -530,7 +492,7 @@ impl Store {
                      ORDER BY created_at",
                 )
                 .bind(organization_id.to_string())
-                .fetch_all(self.pool())
+                .fetch_all(self.reader())
                 .await?
             }
         };
@@ -541,14 +503,22 @@ impl Store {
         &self,
         tenant_id: TenantId,
     ) -> Result<Vec<WebhookSubscription>> {
+        if let Some(cached) = self.cached_subscriptions(tenant_id) {
+            return Ok(cached);
+        }
         let rows = sqlx::query(
             "SELECT id, organization_id, tenant_id, url, created_at
              FROM webhook_subscriptions WHERE tenant_id = ? ORDER BY created_at",
         )
         .bind(tenant_id.to_string())
-        .fetch_all(self.pool())
+        .fetch_all(self.reader())
         .await?;
-        rows.iter().map(subscription_from_row).collect()
+        let subscriptions: Vec<WebhookSubscription> = rows
+            .iter()
+            .map(subscription_from_row)
+            .collect::<Result<_>>()?;
+        self.cache_subscriptions(tenant_id, subscriptions.clone());
+        Ok(subscriptions)
     }
 
     pub async fn insert_webhook_delivery(
@@ -653,7 +623,7 @@ impl Store {
                 )
                 .bind(organization_id.to_string())
                 .bind(tenant_id.to_string())
-                .fetch_all(self.pool())
+                .fetch_all(self.reader())
                 .await?
             }
             (AuthScope::Overseer { organization_id }, Some(tenant_id)) => {
@@ -664,7 +634,7 @@ impl Store {
                 )
                 .bind(organization_id.to_string())
                 .bind(tenant_id.to_string())
-                .fetch_all(self.pool())
+                .fetch_all(self.reader())
                 .await?
             }
             (AuthScope::Overseer { organization_id }, None) => {
@@ -674,28 +644,11 @@ impl Store {
                      ORDER BY created_at DESC",
                 )
                 .bind(organization_id.to_string())
-                .fetch_all(self.pool())
+                .fetch_all(self.reader())
                 .await?
             }
         };
         rows.iter().map(delivery_from_row).collect()
-    }
-
-    async fn get_inbound_by_provider(
-        &self,
-        instance_id: InstanceId,
-        provider_message_id: &str,
-    ) -> Result<InboundMessage> {
-        let row = sqlx::query(
-            "SELECT * FROM inbound_messages
-             WHERE instance_id = ? AND provider_message_id = ?",
-        )
-        .bind(instance_id.to_string())
-        .bind(provider_message_id)
-        .fetch_optional(self.pool())
-        .await?
-        .ok_or(CoreError::NotFound)?;
-        inbound_from_row(&row)
     }
 }
 
@@ -709,7 +662,7 @@ fn parse_time(raw: String) -> Result<DateTime<Utc>> {
         .map_err(|_| CoreError::Invalid("invalid timestamp in database".into()))
 }
 
-fn inbound_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<InboundMessage> {
+pub(crate) fn inbound_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<InboundMessage> {
     let payload_raw: String = row.try_get("payload")?;
     let from_me: i64 = row.try_get("from_me")?;
     Ok(InboundMessage {

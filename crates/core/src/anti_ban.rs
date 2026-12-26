@@ -419,7 +419,7 @@ impl Store {
         )
         .bind(instance_id.to_string())
         .bind(since.to_rfc3339())
-        .fetch_all(self.pool())
+        .fetch_all(self.reader())
         .await?;
         rows.iter()
             .map(|row| {
@@ -460,7 +460,7 @@ impl Store {
              FROM instance_pacing_state WHERE instance_id = ?",
         )
         .bind(instance_id.to_string())
-        .fetch_optional(self.pool())
+        .fetch_optional(self.reader())
         .await?;
         let Some(row) = row else {
             return Ok(BurstRestState::default());
@@ -513,7 +513,7 @@ impl Store {
         )
         .bind(instance_id.to_string())
         .bind(exclude_job_id.to_string())
-        .fetch_all(self.pool())
+        .fetch_all(self.reader())
         .await?;
         rows.iter()
             .map(|row| row.try_get::<String, _>("body"))
