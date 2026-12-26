@@ -1,10 +1,14 @@
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 
+/// SHA-256 digest of a bearer token as raw bytes.
+pub fn hash_token_bytes(raw: &str) -> [u8; 32] {
+    Sha256::digest(raw.as_bytes()).into()
+}
+
 /// SHA-256 hex digest of a bearer token. The raw token is never persisted.
 pub fn hash_token(raw: &str) -> String {
-    let digest = Sha256::digest(raw.as_bytes());
-    hex::encode(digest)
+    hex::encode(hash_token_bytes(raw))
 }
 
 /// Generate a high-entropy bearer token. Callers must persist only [`hash_token`].

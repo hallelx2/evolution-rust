@@ -446,7 +446,7 @@ impl Store {
              FROM campaigns WHERE id = ?",
         )
         .bind(campaign_id.to_string())
-        .fetch_optional(self.pool())
+        .fetch_optional(self.reader())
         .await?
         .ok_or(CoreError::NotFound)?;
         let campaign = campaign_from_row(&row)?;
@@ -493,7 +493,7 @@ impl Store {
                 )
                 .bind(organization_id.to_string())
                 .bind(tenant_id.to_string())
-                .fetch_all(self.pool())
+                .fetch_all(self.reader())
                 .await?
             }
             (AuthScope::Overseer { organization_id }, Some(tenant_id)) => {
@@ -506,7 +506,7 @@ impl Store {
                 )
                 .bind(organization_id.to_string())
                 .bind(tenant_id.to_string())
-                .fetch_all(self.pool())
+                .fetch_all(self.reader())
                 .await?
             }
             (AuthScope::Overseer { organization_id }, None) => {
@@ -516,7 +516,7 @@ impl Store {
                      FROM campaigns WHERE organization_id = ? ORDER BY created_at",
                 )
                 .bind(organization_id.to_string())
-                .fetch_all(self.pool())
+                .fetch_all(self.reader())
                 .await?
             }
         };
@@ -652,7 +652,7 @@ impl Store {
         )
         .bind(campaign.id.to_string())
         .bind(campaign.tenant_id.to_string())
-        .fetch_all(self.pool())
+        .fetch_all(self.reader())
         .await?;
         rows.iter().map(recipient_from_row).collect()
     }
@@ -670,7 +670,7 @@ impl Store {
         )
         .bind(campaign.id.to_string())
         .bind(campaign.tenant_id.to_string())
-        .fetch_all(self.pool())
+        .fetch_all(self.reader())
         .await?;
         rows.iter().map(step_from_row).collect()
     }
@@ -899,7 +899,7 @@ impl Store {
         )
         .bind(campaign.id.to_string())
         .bind(campaign.tenant_id.to_string())
-        .fetch_all(self.pool())
+        .fetch_all(self.reader())
         .await?;
         let steps = sqlx::query(
             "SELECT id, body FROM campaign_steps
@@ -907,7 +907,7 @@ impl Store {
         )
         .bind(campaign.id.to_string())
         .bind(campaign.tenant_id.to_string())
-        .fetch_all(self.pool())
+        .fetch_all(self.reader())
         .await?;
         let now = Utc::now().to_rfc3339();
         let mut tx = self.pool().begin().await?;
@@ -952,7 +952,7 @@ impl Store {
     pub async fn get_job(&self, job_id: OutboundJobId) -> Result<OutboundJob> {
         let row = sqlx::query(JOB_SELECT)
             .bind(job_id.to_string())
-            .fetch_optional(self.pool())
+            .fetch_optional(self.reader())
             .await?
             .ok_or(CoreError::NotFound)?;
         job_from_row(&row)
@@ -972,7 +972,7 @@ impl Store {
         )
         .bind(tenant_id.to_string())
         .bind(campaign_id.to_string())
-        .fetch_all(self.pool())
+        .fetch_all(self.reader())
         .await?;
         rows.iter().map(job_from_row).collect()
     }
@@ -999,7 +999,7 @@ impl Store {
              LIMIT ?",
         )
         .bind(limit)
-        .fetch_all(self.pool())
+        .fetch_all(self.reader())
         .await?;
         rows.iter().map(job_from_row).collect()
     }
@@ -1180,7 +1180,7 @@ impl Store {
         )
         .bind(tenant_id.to_string())
         .bind(campaign_id.to_string())
-        .fetch_one(self.pool())
+        .fetch_one(self.reader())
         .await?;
         Ok(remaining == 0)
     }
@@ -1232,7 +1232,7 @@ impl Store {
              FROM instance_rate_limits WHERE instance_id = ?",
         )
         .bind(instance_id.to_string())
-        .fetch_optional(self.pool())
+        .fetch_optional(self.reader())
         .await?
         .ok_or(CoreError::NotFound)?;
         rate_limit_from_row(&row)
@@ -1371,6 +1371,7 @@ impl Store {
         .bind(instance_id.to_string())
         .execute(self.pool())
         .await?;
+        self.invalidate_instance(instance_id);
         self.get_instance_rate_limit(instance_id).await
     }
 
@@ -1398,6 +1399,7 @@ impl Store {
         .bind(instance_id.to_string())
         .execute(self.pool())
         .await?;
+        self.invalidate_instance(instance_id);
         self.get_instance_rate_limit(instance_id).await
     }
 
@@ -1420,6 +1422,7 @@ impl Store {
         .bind(instance_id.to_string())
         .execute(self.pool())
         .await?;
+        self.invalidate_instance(instance_id);
         self.get_instance_rate_limit(instance_id).await
     }
 
@@ -1437,6 +1440,7 @@ impl Store {
         .bind(instance_id.to_string())
         .execute(self.pool())
         .await?;
+        self.invalidate_instance(instance_id);
         self.get_instance_rate_limit(instance_id).await
     }
 
@@ -1470,6 +1474,7 @@ impl Store {
         .bind(instance_id.to_string())
         .execute(self.pool())
         .await?;
+        self.invalidate_instance(instance_id);
         self.get_instance_rate_limit(instance_id).await
     }
 
@@ -1544,7 +1549,7 @@ impl Store {
         )
         .bind(tenant_id.to_string())
         .bind(recipient.trim())
-        .fetch_optional(self.pool())
+        .fetch_optional(self.reader())
         .await?;
         row.as_ref().map(suppression_from_row).transpose()
     }

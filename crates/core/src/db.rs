@@ -1,0 +1,79 @@
+use std::str::FromStr;
+use std::time::Duration;
+
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+use sqlx::SqlitePool;
+
+use crate::error::{CoreError, Result};
+
+const READER_CONNECTIONS: u32 = 4;
+const WRITER_CONNECTIONS: u32 = 1;
+
+pub(crate) fn is_memory_url(database_url: &str) -> bool {
+    database_url.contains(":memory:") || database_url.contains("mode=memory")
+}
+
+fn base_options(database_url: &str, memory: bool) -> Result<SqliteConnectOptions> {
+    let mut options = SqliteConnectOptions::from_str(database_url)
+        .map_err(CoreError::Database)?
+        .create_if_missing(true)
+        .foreign_keys(true)
+        .busy_timeout(Duration::from_secs(5))
+        .synchronous(SqliteSynchronous::Normal)
+        .pragma("cache_size", "-8000")
+        .pragma("temp_store", "MEMORY")
+        .pragma("wal_autocheckpoint", "1000");
+    if !memory {
+        options = options
+            .journal_mode(SqliteJournalMode::Wal)
+            .pragma("mmap_size", "33554432");
+    }
+    Ok(options)
+}
+
+pub(crate) async fn open_writer(database_url: &str) -> Result<SqlitePool> {
+    let memory = is_memory_url(database_url);
+    let options = base_options(database_url, memory)?;
+    let pool = SqlitePoolOptions::new()
+        .max_connections(WRITER_CONNECTIONS)
+        .connect_with(options)
+        .await?;
+    Ok(pool)
+}
+
+pub(crate) async fn open_reader(database_url: &str, writer: &SqlitePool) -> Result<SqlitePool> {
+    if is_memory_url(database_url) {
+        // Private `:memory:` databases are per-connection. Tests share one pool.
+        return Ok(writer.clone());
+    }
+    let options = base_options(database_url, false)?
+        .read_only(true)
+        .create_if_missing(false);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(READER_CONNECTIONS)
+        .connect_with(options)
+        .await?;
+    Ok(pool)
+}
+
+pub(crate) async fn migrate_if_needed(pool: &SqlitePool) -> Result<()> {
+    let migrator = sqlx::migrate!("./migrations");
+    let expected = migrator.migrations.len() as i64;
+    let applied: Option<i64> = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
+    )
+    .fetch_optional(pool)
+    .await?;
+    if applied.unwrap_or(0) > 0 {
+        let done: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE success = 1")
+                .fetch_one(pool)
+                .await
+                .unwrap_or(0);
+        if done >= expected {
+            return Ok(());
+        }
+    }
+    migrator.run(pool).await?;
+    Ok(())
+}

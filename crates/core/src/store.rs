@@ -1,60 +1,86 @@
 use chrono::{DateTime, Utc};
+use parking_lot::RwLock;
+use rustc_hash::FxHashMap;
 use serde_json::json;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::str::FromStr;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+use tokio::sync::{mpsc, oneshot};
 
-use crate::auth::{generate_token, hash_token};
+use crate::auth::{generate_token, hash_token, hash_token_bytes};
+use crate::coalesce::{apply_audit, apply_inbound, spawn_writer, WriteOp, WRITE_QUEUE_CAPACITY};
+use crate::db::{migrate_if_needed, open_reader, open_writer};
 use crate::error::{CoreError, Result};
 use crate::ids::{
     AuditLogId, ContactNoteId, InstanceId, OrganizationId, StagedSendId, TenantId, TokenId,
 };
-use crate::inbox::WebhookInstanceAuth;
+use crate::inbox::{
+    InboundMessage, InsertInboundResult, NewInboundMessage, WebhookInstanceAuth,
+    WebhookSubscription,
+};
 use crate::models::{
     AuditLog, AuditLogFilter, AuthContext, AuthScope, ContactNote, IssuedToken, Organization,
     ScopeKind, ScopedToken, StagedSend, StagedSendStatus, Tenant, TokenMetadata, WhatsAppInstance,
 };
 
 const AUTH_CACHE_CAPACITY: usize = 4096;
+const INBOUND_DEDUP_CAPACITY: usize = 4096;
+
+type InboundDedupKey = (InstanceId, String);
 
 #[derive(Clone)]
 pub struct Store {
-    pool: SqlitePool,
-    auth_cache: Arc<RwLock<HashMap<String, AuthContext>>>,
-    webhook_cache: Arc<RwLock<HashMap<InstanceId, WebhookInstanceAuth>>>,
+    writer: SqlitePool,
+    reader: SqlitePool,
+    auth_cache: Arc<RwLock<FxHashMap<[u8; 32], AuthContext>>>,
+    webhook_cache: Arc<RwLock<FxHashMap<InstanceId, Arc<WebhookInstanceAuth>>>>,
+    instance_cache: Arc<RwLock<FxHashMap<InstanceId, WhatsAppInstance>>>,
+    subscription_cache: Arc<RwLock<FxHashMap<TenantId, Vec<WebhookSubscription>>>>,
+    inbound_dedup: Arc<RwLock<InboundDedup>>,
+    write_tx: mpsc::Sender<WriteOp>,
+}
+
+#[derive(Default)]
+pub(crate) struct InboundDedup {
+    order: VecDeque<InboundDedupKey>,
+    messages: FxHashMap<InboundDedupKey, InboundMessage>,
+}
+
+pub(crate) fn remember_inbound(dedup: &RwLock<InboundDedup>, message: &InboundMessage) {
+    let key = (message.instance_id, message.provider_message_id.clone());
+    let mut dedup = dedup.write();
+    if dedup.messages.contains_key(&key) {
+        return;
+    }
+    if dedup.order.len() >= INBOUND_DEDUP_CAPACITY {
+        if let Some(old) = dedup.order.pop_front() {
+            dedup.messages.remove(&old);
+        }
+    }
+    let mut slim = message.clone();
+    slim.payload = json!({});
+    dedup.order.push_back(key.clone());
+    dedup.messages.insert(key, slim);
 }
 
 impl Store {
     pub async fn connect(database_url: &str) -> Result<Self> {
-        let memory = database_url.contains(":memory:");
-        let mut options = SqliteConnectOptions::from_str(database_url)
-            .map_err(CoreError::Database)?
-            .create_if_missing(true)
-            .foreign_keys(true)
-            .busy_timeout(std::time::Duration::from_secs(5))
-            .synchronous(SqliteSynchronous::Normal)
-            .pragma("cache_size", "-16000")
-            .pragma("temp_store", "MEMORY");
-        if !memory {
-            options = options
-                .journal_mode(SqliteJournalMode::Wal)
-                .pragma("mmap_size", "67108864");
-        }
-        // WAL allows concurrent readers while writes stay serialized on one
-        // SQLite writer. Keep in-memory pools single-connection.
-        let max_connections = if memory { 1 } else { 8 };
-        let pool = SqlitePoolOptions::new()
-            .max_connections(max_connections)
-            .connect_with(options)
-            .await?;
+        let writer = open_writer(database_url).await?;
+        migrate_if_needed(&writer).await?;
+        let reader = open_reader(database_url, &writer).await?;
+        let (write_tx, write_rx) = mpsc::channel(WRITE_QUEUE_CAPACITY);
         let store = Self {
-            pool,
-            auth_cache: Arc::new(RwLock::new(HashMap::new())),
-            webhook_cache: Arc::new(RwLock::new(HashMap::new())),
+            writer,
+            reader,
+            auth_cache: Arc::new(RwLock::new(FxHashMap::default())),
+            webhook_cache: Arc::new(RwLock::new(FxHashMap::default())),
+            instance_cache: Arc::new(RwLock::new(FxHashMap::default())),
+            subscription_cache: Arc::new(RwLock::new(FxHashMap::default())),
+            inbound_dedup: Arc::new(RwLock::new(InboundDedup::default())),
+            write_tx,
         };
-        store.migrate().await?;
+        spawn_writer(store.writer.clone(), store.inbound_dedup.clone(), write_rx);
         Ok(store)
     }
 
@@ -63,17 +89,103 @@ impl Store {
     }
 
     pub async fn migrate(&self) -> Result<()> {
-        sqlx::migrate!("./migrations").run(&self.pool).await?;
-        Ok(())
+        migrate_if_needed(&self.writer).await
     }
 
     pub fn pool(&self) -> &SqlitePool {
-        &self.pool
+        &self.writer
+    }
+
+    pub fn reader(&self) -> &SqlitePool {
+        &self.reader
+    }
+
+    pub(crate) fn cached_inbound_message(
+        &self,
+        instance_id: InstanceId,
+        provider_message_id: &str,
+    ) -> Option<InboundMessage> {
+        self.inbound_dedup
+            .read()
+            .messages
+            .get(&(instance_id, provider_message_id.to_string()))
+            .cloned()
+    }
+
+    pub(crate) async fn enqueue_inbound(
+        &self,
+        incoming: NewInboundMessage,
+    ) -> Result<InsertInboundResult> {
+        if self.write_tx.capacity() == WRITE_QUEUE_CAPACITY {
+            let mut conn = self.writer.acquire().await?;
+            let result = apply_inbound(&mut conn, incoming).await?;
+            remember_inbound(&self.inbound_dedup, &result.message);
+            return Ok(result);
+        }
+        self.enqueue_write(|reply| WriteOp::Inbound { incoming, reply })
+            .await
+    }
+
+    pub(crate) fn cache_instance(&self, instance: WhatsAppInstance) {
+        let mut cache = self.instance_cache.write();
+        if cache.len() >= AUTH_CACHE_CAPACITY && !cache.contains_key(&instance.id) {
+            cache.clear();
+        }
+        cache.insert(instance.id, instance);
+    }
+
+    pub(crate) fn invalidate_instance(&self, instance_id: InstanceId) {
+        self.instance_cache.write().remove(&instance_id);
+        self.invalidate_webhook_auth(instance_id);
+    }
+
+    fn cached_instance(&self, instance_id: InstanceId) -> Option<WhatsAppInstance> {
+        self.instance_cache.read().get(&instance_id).cloned()
+    }
+
+    pub(crate) fn invalidate_subscriptions(&self, tenant_id: TenantId) {
+        self.subscription_cache.write().remove(&tenant_id);
+    }
+
+    pub(crate) fn cached_subscriptions(
+        &self,
+        tenant_id: TenantId,
+    ) -> Option<Vec<WebhookSubscription>> {
+        self.subscription_cache.read().get(&tenant_id).cloned()
+    }
+
+    pub(crate) fn cache_subscriptions(
+        &self,
+        tenant_id: TenantId,
+        subscriptions: Vec<WebhookSubscription>,
+    ) {
+        self.subscription_cache
+            .write()
+            .insert(tenant_id, subscriptions);
+    }
+
+    async fn enqueue_write<T>(
+        &self,
+        op: impl FnOnce(oneshot::Sender<Result<T>>) -> WriteOp,
+    ) -> Result<T> {
+        let (tx, rx) = oneshot::channel();
+        self.write_tx
+            .send(op(tx))
+            .await
+            .map_err(|_| CoreError::Invalid("write coalescer stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Invalid("write coalescer dropped reply".into()))?
+    }
+
+    #[cfg(test)]
+    pub async fn coalesce_inject_failure(&self) -> Result<()> {
+        self.enqueue_write(|reply| WriteOp::FailBatch { reply })
+            .await
     }
 
     pub async fn organization_count(&self) -> Result<i64> {
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM organizations")
-            .fetch_one(&self.pool)
+            .fetch_one(self.reader())
             .await?;
         Ok(count)
     }
@@ -89,7 +201,7 @@ impl Store {
             .bind(org.id.to_string())
             .bind(&org.name)
             .bind(org.created_at.to_rfc3339())
-            .execute(&self.pool)
+            .execute(&self.writer)
             .await?;
         Ok(org)
     }
@@ -112,7 +224,7 @@ impl Store {
         .bind(tenant.organization_id.to_string())
         .bind(&tenant.name)
         .bind(tenant.created_at.to_rfc3339())
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(tenant)
     }
@@ -159,8 +271,9 @@ impl Store {
         .bind(&instance.engine_kind)
         .bind(&instance.status)
         .bind(instance.created_at.to_rfc3339())
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
+        self.cache_instance(instance.clone());
         Ok(instance)
     }
 
@@ -221,7 +334,7 @@ impl Store {
         .bind(&record.token_prefix)
         .bind(record.created_at.to_rfc3339())
         .bind(expires_at.map(|ts| ts.to_rfc3339()))
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(IssuedToken { record, raw_token })
     }
@@ -230,29 +343,30 @@ impl Store {
         if raw_token.is_empty() {
             return Err(CoreError::Unauthorized);
         }
-        let token_hash = hash_token(raw_token);
-        if let Some(cached) = self.cached_auth(&token_hash) {
+        let token_hash_bytes = hash_token_bytes(raw_token);
+        if let Some(cached) = self.cached_auth(&token_hash_bytes) {
             return Ok(cached);
         }
+        let token_hash = hex::encode(token_hash_bytes);
         let row = sqlx::query(
             "SELECT id, scope_kind, organization_id, tenant_id, instance_id, revoked_at, expires_at
              FROM scoped_tokens WHERE token_hash = ?",
         )
         .bind(&token_hash)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.reader())
         .await?;
         let Some(row) = row else {
             return Err(CoreError::Unauthorized);
         };
         let revoked_at: Option<String> = row.try_get("revoked_at")?;
         if revoked_at.is_some() {
-            self.invalidate_auth_hash(&token_hash);
+            self.invalidate_auth_hash(&token_hash_bytes);
             return Err(CoreError::Unauthorized);
         }
         let expires_at: Option<String> = row.try_get("expires_at")?;
         if let Some(expires_at) = expires_at {
             if parse_time(expires_at)? <= Utc::now() {
-                self.invalidate_auth_hash(&token_hash);
+                self.invalidate_auth_hash(&token_hash_bytes);
                 return Err(CoreError::Unauthorized);
             }
         }
@@ -293,13 +407,13 @@ impl Store {
             }
         };
         let context = AuthContext { token_id, scope };
-        self.cache_auth(token_hash.clone(), context);
+        self.cache_auth(token_hash_bytes, context);
         // Opportunistic last_used_at write: only on cache miss so the hot path
         // stays a hash lookup after the first successful resolve.
         let _ = sqlx::query("UPDATE scoped_tokens SET last_used_at = ? WHERE id = ?")
             .bind(Utc::now().to_rfc3339())
             .bind(token_id.to_string())
-            .execute(&self.pool)
+            .execute(&self.writer)
             .await;
         Ok(context)
     }
@@ -308,72 +422,54 @@ impl Store {
     pub async fn revoke_token(&self, token_id: TokenId) -> Result<()> {
         let row = sqlx::query("SELECT token_hash FROM scoped_tokens WHERE id = ?")
             .bind(token_id.to_string())
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.reader())
             .await?
             .ok_or(CoreError::NotFound)?;
         let token_hash: String = row.try_get("token_hash")?;
         sqlx::query("UPDATE scoped_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL")
             .bind(Utc::now().to_rfc3339())
             .bind(token_id.to_string())
-            .execute(&self.pool)
+            .execute(&self.writer)
             .await?;
-        self.invalidate_auth_hash(&token_hash);
+        if let Ok(bytes) = decode_token_hash(&token_hash) {
+            self.invalidate_auth_hash(&bytes);
+        }
         Ok(())
     }
 
-    fn cached_auth(&self, token_hash: &str) -> Option<AuthContext> {
-        self.auth_cache
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(token_hash)
-            .copied()
+    fn cached_auth(&self, token_hash: &[u8; 32]) -> Option<AuthContext> {
+        self.auth_cache.read().get(token_hash).copied()
     }
 
-    fn cache_auth(&self, token_hash: String, context: AuthContext) {
-        let mut cache = self
-            .auth_cache
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    fn cache_auth(&self, token_hash: [u8; 32], context: AuthContext) {
+        let mut cache = self.auth_cache.write();
         if cache.len() >= AUTH_CACHE_CAPACITY && !cache.contains_key(&token_hash) {
             cache.clear();
         }
         cache.insert(token_hash, context);
     }
 
-    fn invalidate_auth_hash(&self, token_hash: &str) {
-        self.auth_cache
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(token_hash);
+    fn invalidate_auth_hash(&self, token_hash: &[u8; 32]) {
+        self.auth_cache.write().remove(token_hash);
     }
 
     pub(crate) fn cached_webhook_auth(
         &self,
         instance_id: InstanceId,
-    ) -> Option<WebhookInstanceAuth> {
-        self.webhook_cache
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&instance_id)
-            .cloned()
+    ) -> Option<Arc<WebhookInstanceAuth>> {
+        self.webhook_cache.read().get(&instance_id).cloned()
     }
 
     pub(crate) fn cache_webhook_auth(&self, instance_id: InstanceId, auth: WebhookInstanceAuth) {
-        let mut cache = self
-            .webhook_cache
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut cache = self.webhook_cache.write();
         if cache.len() >= AUTH_CACHE_CAPACITY && !cache.contains_key(&instance_id) {
             cache.clear();
         }
-        cache.insert(instance_id, auth);
+        cache.insert(instance_id, Arc::new(auth));
     }
 
     pub(crate) fn invalidate_webhook_auth(&self, instance_id: InstanceId) {
-        self.webhook_cache
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&instance_id);
+        self.webhook_cache.write().remove(&instance_id);
     }
 
     pub async fn get_instances_by_ids(
@@ -395,7 +491,7 @@ impl Store {
             }
         }
         builder.push(")");
-        let rows = builder.build().fetch_all(&self.pool).await?;
+        let rows = builder.build().fetch_all(self.reader()).await?;
         for row in rows {
             let instance = instance_from_row(&row)?;
             found.insert(instance.id, instance);
@@ -406,7 +502,7 @@ impl Store {
     pub async fn get_organization(&self, scope: AuthScope) -> Result<Organization> {
         let row = sqlx::query("SELECT id, name, created_at FROM organizations WHERE id = ?")
             .bind(scope.organization_id().to_string())
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.reader())
             .await?
             .ok_or(CoreError::NotFound)?;
         organization_from_row(&row)
@@ -420,7 +516,7 @@ impl Store {
                      FROM tenants WHERE organization_id = ? ORDER BY created_at",
                 )
                 .bind(organization_id.to_string())
-                .fetch_all(&self.pool)
+                .fetch_all(self.reader())
                 .await?
             }
             AuthScope::Tenant {
@@ -438,7 +534,7 @@ impl Store {
                 )
                 .bind(organization_id.to_string())
                 .bind(tenant_id.to_string())
-                .fetch_all(&self.pool)
+                .fetch_all(self.reader())
                 .await?
             }
         };
@@ -455,7 +551,7 @@ impl Store {
         )
         .bind(tenant_id.to_string())
         .bind(scope.organization_id().to_string())
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.reader())
         .await?
         .ok_or(CoreError::NotFound)?;
         let tenant = tenant_from_row(&row)?;
@@ -509,7 +605,7 @@ impl Store {
                 )
                 .bind(organization_id.to_string())
                 .bind(tenant_id.to_string())
-                .fetch_all(&self.pool)
+                .fetch_all(self.reader())
                 .await?
                 }
                 (AuthScope::Overseer { organization_id }, Some(tenant_id)) => sqlx::query(
@@ -520,7 +616,7 @@ impl Store {
                 )
                 .bind(organization_id.to_string())
                 .bind(tenant_id.to_string())
-                .fetch_all(&self.pool)
+                .fetch_all(self.reader())
                 .await?,
                 (AuthScope::Overseer { organization_id }, None) => sqlx::query(
                     "SELECT id, organization_id, tenant_id, name, engine_name, engine_kind, status, created_at
@@ -529,7 +625,7 @@ impl Store {
                      ORDER BY created_at",
                 )
                 .bind(organization_id.to_string())
-                .fetch_all(&self.pool)
+                .fetch_all(self.reader())
                 .await?,
             };
         let mut instances: Vec<WhatsAppInstance> =
@@ -546,15 +642,21 @@ impl Store {
         scope: AuthScope,
         instance_id: InstanceId,
     ) -> Result<WhatsAppInstance> {
-        let row = sqlx::query(
-            "SELECT id, organization_id, tenant_id, name, engine_name, engine_kind, status, created_at
-             FROM whatsapp_instances WHERE id = ?",
-        )
-        .bind(instance_id.to_string())
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or(CoreError::NotFound)?;
-        let instance = instance_from_row(&row)?;
+        let instance = if let Some(cached) = self.cached_instance(instance_id) {
+            cached
+        } else {
+            let row = sqlx::query(
+                "SELECT id, organization_id, tenant_id, name, engine_name, engine_kind, status, created_at
+                 FROM whatsapp_instances WHERE id = ?",
+            )
+            .bind(instance_id.to_string())
+            .fetch_optional(self.reader())
+            .await?
+            .ok_or(CoreError::NotFound)?;
+            let instance = instance_from_row(&row)?;
+            self.cache_instance(instance.clone());
+            instance
+        };
         if !scope.allows_organization(instance.organization_id) {
             return Err(CoreError::Forbidden);
         }
@@ -675,26 +777,18 @@ impl Store {
             instance_id,
             created_at: Utc::now(),
         };
-        sqlx::query(
-            "INSERT INTO audit_logs
-             (id, organization_id, tenant_id, actor_token_id, action, resource_type, resource_id,
-              details, outcome, instance_id, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(entry.id.to_string())
-        .bind(entry.organization_id.to_string())
-        .bind(entry.tenant_id.map(|id| id.to_string()))
-        .bind(entry.actor_token_id.to_string())
-        .bind(&entry.action)
-        .bind(&entry.resource_type)
-        .bind(&entry.resource_id)
-        .bind(serde_json::to_string(&entry.details).unwrap_or_else(|_| "{}".into()))
-        .bind(&entry.outcome)
-        .bind(entry.instance_id.map(|id| id.to_string()))
-        .bind(entry.created_at.to_rfc3339())
-        .execute(&self.pool)
-        .await?;
-        Ok(entry)
+        let details_json = serde_json::to_string(&entry.details).unwrap_or_else(|_| "{}".into());
+        if self.write_tx.capacity() == WRITE_QUEUE_CAPACITY {
+            let mut conn = self.writer.acquire().await?;
+            apply_audit(&mut conn, &entry, &details_json).await?;
+            return Ok(entry);
+        }
+        self.enqueue_write(|reply| WriteOp::Audit {
+            entry: entry.clone(),
+            details_json,
+            reply,
+        })
+        .await
     }
 
     pub async fn list_audit_logs(&self, scope: AuthScope) -> Result<Vec<AuditLog>> {
@@ -750,7 +844,7 @@ impl Store {
             builder.push_bind(instance_id.to_string());
         }
         builder.push(" ORDER BY created_at DESC");
-        let rows = builder.build().fetch_all(&self.pool).await?;
+        let rows = builder.build().fetch_all(self.reader()).await?;
         rows.iter().map(audit_from_row).collect()
     }
 
@@ -809,7 +903,7 @@ impl Store {
                      ORDER BY created_at",
                 )
                 .bind(organization_id.to_string())
-                .fetch_all(&self.pool)
+                .fetch_all(self.reader())
                 .await?
             }
             AuthScope::Tenant {
@@ -825,7 +919,7 @@ impl Store {
                 )
                 .bind(organization_id.to_string())
                 .bind(tenant_id.to_string())
-                .fetch_all(&self.pool)
+                .fetch_all(self.reader())
                 .await?
             }
             AuthScope::Instance { .. } => return Err(CoreError::Forbidden),
@@ -847,7 +941,7 @@ impl Store {
              FROM scoped_tokens WHERE id = ?",
         )
         .bind(token_id.to_string())
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.reader())
         .await?
         .ok_or(CoreError::NotFound)?;
         let metadata = token_metadata_from_row(&row)?;
@@ -875,7 +969,7 @@ impl Store {
             "SELECT auto_send_policy FROM instance_auto_send_policies WHERE instance_id = ?",
         )
         .bind(instance.id.to_string())
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.reader())
         .await?;
         match row {
             Some(row) => {
@@ -906,7 +1000,7 @@ impl Store {
         .bind(instance.tenant_id.to_string())
         .bind(if enabled { 1 } else { 0 })
         .bind(Utc::now().to_rfc3339())
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(enabled)
     }
@@ -931,7 +1025,7 @@ impl Store {
         .bind(instance.tenant_id.to_string())
         .bind(instance.id.to_string())
         .bind(contact_jid)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.reader())
         .await?;
         let now = Utc::now();
         if let Some(row) = existing {
@@ -940,7 +1034,7 @@ impl Store {
                 .bind(notes)
                 .bind(now.to_rfc3339())
                 .bind(id.to_string())
-                .execute(&self.pool)
+                .execute(&self.writer)
                 .await?;
             return Ok(ContactNote {
                 id,
@@ -973,7 +1067,7 @@ impl Store {
         .bind(&note.contact_jid)
         .bind(&note.notes)
         .bind(note.updated_at.to_rfc3339())
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(note)
     }
@@ -993,7 +1087,7 @@ impl Store {
         .bind(instance.tenant_id.to_string())
         .bind(instance.id.to_string())
         .bind(contact_jid)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.reader())
         .await?;
         row.as_ref().map(contact_note_from_row).transpose()
     }
@@ -1037,7 +1131,7 @@ impl Store {
         .bind(staged.created_by_token_id.to_string())
         .bind(staged.created_at.to_rfc3339())
         .bind(staged.updated_at.to_rfc3339())
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(staged)
     }
@@ -1053,7 +1147,7 @@ impl Store {
              FROM staged_sends WHERE id = ?",
         )
         .bind(staged_id.to_string())
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.reader())
         .await?
         .ok_or(CoreError::NotFound)?;
         let staged = staged_send_from_row(&row)?;
@@ -1091,7 +1185,7 @@ impl Store {
                 .bind(organization_id.to_string())
                 .bind(tenant_id.to_string())
                 .bind(status.as_str())
-                .fetch_all(&self.pool)
+                .fetch_all(self.reader())
                 .await?
             }
             (
@@ -1115,7 +1209,7 @@ impl Store {
                 )
                 .bind(organization_id.to_string())
                 .bind(tenant_id.to_string())
-                .fetch_all(&self.pool)
+                .fetch_all(self.reader())
                 .await?
             }
             (AuthScope::Overseer { organization_id }, Some(status)) => {
@@ -1128,7 +1222,7 @@ impl Store {
                 )
                 .bind(organization_id.to_string())
                 .bind(status.as_str())
-                .fetch_all(&self.pool)
+                .fetch_all(self.reader())
                 .await?
             }
             (AuthScope::Overseer { organization_id }, None) => {
@@ -1140,7 +1234,7 @@ impl Store {
                      ORDER BY created_at",
                 )
                 .bind(organization_id.to_string())
-                .fetch_all(&self.pool)
+                .fetch_all(self.reader())
                 .await?
             }
         };
@@ -1183,7 +1277,7 @@ impl Store {
         .bind(Utc::now().to_rfc3339())
         .bind(staged.id.to_string())
         .bind(staged.tenant_id.to_string())
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         self.get_staged_send(scope, staged_id).await
     }
@@ -1212,7 +1306,7 @@ impl Store {
         .bind(staged.id.to_string())
         .bind(staged.tenant_id.to_string())
         .bind(from.as_str())
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         if result.rows_affected() == 0 {
             return Err(CoreError::Conflict(
@@ -1225,7 +1319,7 @@ impl Store {
     async fn assert_scope_exists(&self, scope: AuthScope) -> Result<()> {
         let org = sqlx::query("SELECT id FROM organizations WHERE id = ?")
             .bind(scope.organization_id().to_string())
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.reader())
             .await?;
         if org.is_none() {
             return Err(CoreError::NotFound);
@@ -1239,7 +1333,7 @@ impl Store {
                     sqlx::query("SELECT id FROM tenants WHERE id = ? AND organization_id = ?")
                         .bind(tenant_id.to_string())
                         .bind(organization_id.to_string())
-                        .fetch_optional(&self.pool)
+                        .fetch_optional(self.reader())
                         .await?;
                 if tenant.is_none() {
                     return Err(CoreError::NotFound);
@@ -1257,7 +1351,7 @@ impl Store {
                 .bind(instance_id.to_string())
                 .bind(tenant_id.to_string())
                 .bind(organization_id.to_string())
-                .fetch_optional(&self.pool)
+                .fetch_optional(self.reader())
                 .await?;
                 if instance.is_none() {
                     return Err(CoreError::NotFound);
@@ -1407,6 +1501,14 @@ fn token_metadata_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<TokenMetadat
 
 fn token_prefix(raw: &str) -> String {
     raw.chars().take(12).collect()
+}
+
+fn decode_token_hash(hex_hash: &str) -> Result<[u8; 32]> {
+    let bytes =
+        hex::decode(hex_hash).map_err(|_| CoreError::Invalid("invalid token hash".into()))?;
+    bytes
+        .try_into()
+        .map_err(|_| CoreError::Invalid("invalid token hash length".into()))
 }
 
 fn normalize_engine_kind(raw: &str) -> Result<&'static str> {
