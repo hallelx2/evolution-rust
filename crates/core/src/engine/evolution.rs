@@ -21,7 +21,7 @@ use super::{
 pub struct EvolutionAdapter {
     client: reqwest::Client,
     base_url: String,
-    api_key: String,
+    headers: HeaderMap,
 }
 
 impl EvolutionAdapter {
@@ -30,45 +30,51 @@ impl EvolutionAdapter {
         api_key: impl Into<String>,
     ) -> Result<Self, EngineError> {
         let client = reqwest::Client::builder()
+            .pool_idle_timeout(std::time::Duration::from_secs(90))
+            .pool_max_idle_per_host(32)
+            .tcp_keepalive(std::time::Duration::from_secs(30))
+            .tcp_nodelay(true)
             .build()
             .map_err(|err| EngineError::Http(err.to_string()))?;
+        let api_key = api_key.into();
+        let mut headers = HeaderMap::new();
+        let value = HeaderValue::from_str(&api_key)
+            .map_err(|err| EngineError::Http(format!("invalid apikey header: {err}")))?;
+        headers.insert("apikey", value);
         Ok(Self {
             client,
             base_url: base_url.into().trim_end_matches('/').to_string(),
-            api_key: api_key.into(),
+            headers,
         })
-    }
-
-    fn headers(&self) -> Result<HeaderMap, EngineError> {
-        let mut headers = HeaderMap::new();
-        let value = HeaderValue::from_str(&self.api_key)
-            .map_err(|err| EngineError::Http(format!("invalid apikey header: {err}")))?;
-        headers.insert("apikey", value);
-        Ok(headers)
     }
 
     fn url(&self, path: &str) -> String {
         format!("{}{path}", self.base_url)
     }
 
-    async fn send(&self, request: reqwest::RequestBuilder) -> Result<Value, EngineError> {
+    async fn send_bytes(&self, request: reqwest::RequestBuilder) -> Result<Vec<u8>, EngineError> {
         let response = request
-            .headers(self.headers()?)
+            .headers(self.headers.clone())
             .send()
             .await
             .map_err(|err| EngineError::Http(err.to_string()))?;
         let status = response.status();
         let body = response
-            .text()
+            .bytes()
             .await
             .map_err(|err| EngineError::Http(err.to_string()))?;
         if !status.is_success() {
             return Err(EngineError::Status {
                 status: status.as_u16(),
-                body,
+                body: String::from_utf8_lossy(&body).into_owned(),
             });
         }
-        serde_json::from_str(&body).map_err(|err| EngineError::Parse(err.to_string()))
+        Ok(body.to_vec())
+    }
+
+    async fn send(&self, request: reqwest::RequestBuilder) -> Result<Value, EngineError> {
+        let body = self.send_bytes(request).await?;
+        serde_json::from_slice(&body).map_err(|err| EngineError::Parse(err.to_string()))
     }
 }
 
@@ -88,9 +94,9 @@ struct ConnectionStateInstance {
 impl WhatsAppEngine for EvolutionAdapter {
     async fn instance_status(&self, instance_name: &str) -> Result<InstanceStatus, EngineError> {
         let path = format!("/instance/connectionState/{instance_name}");
-        let value = self.send(self.client.get(self.url(&path))).await?;
+        let body = self.send_bytes(self.client.get(self.url(&path))).await?;
         let parsed: ConnectionStateResponse =
-            serde_json::from_value(value).map_err(|err| EngineError::Parse(err.to_string()))?;
+            serde_json::from_slice(&body).map_err(|err| EngineError::Parse(err.to_string()))?;
         Ok(InstanceStatus {
             instance_name: parsed.instance.instance_name,
             state: parsed.instance.state,
@@ -164,11 +170,10 @@ impl WhatsAppEngine for EvolutionAdapter {
 fn parse_chats(value: Value) -> Result<Vec<Chat>, EngineError> {
     let items = match value {
         Value::Array(items) => items,
-        Value::Object(map) => map
-            .get("chats")
-            .and_then(Value::as_array)
-            .cloned()
-            .ok_or_else(|| EngineError::Parse("expected chat array".into()))?,
+        Value::Object(mut map) => match map.remove("chats") {
+            Some(Value::Array(items)) => items,
+            _ => return Err(EngineError::Parse("expected chat array".into())),
+        },
         _ => return Err(EngineError::Parse("expected chat array".into())),
     };
     items.into_iter().map(parse_chat).collect()
@@ -195,16 +200,18 @@ fn parse_chat(value: Value) -> Result<Chat, EngineError> {
 }
 
 fn parse_messages(value: Value, fallback_chat: &str) -> Result<Vec<Message>, EngineError> {
-    let records = if let Some(records) = value
-        .get("messages")
-        .and_then(|messages| messages.get("records"))
-        .and_then(Value::as_array)
-    {
-        records.clone()
-    } else if let Some(records) = value.as_array() {
-        records.clone()
-    } else {
-        return Err(EngineError::Parse("expected messages.records".into()));
+    let records = match value {
+        Value::Object(mut map) => map
+            .get_mut("messages")
+            .and_then(Value::as_object_mut)
+            .and_then(|messages| messages.remove("records"))
+            .and_then(|records| match records {
+                Value::Array(items) => Some(items),
+                _ => None,
+            })
+            .ok_or_else(|| EngineError::Parse("expected messages.records".into()))?,
+        Value::Array(items) => items,
+        _ => return Err(EngineError::Parse("expected messages.records".into())),
     };
     records
         .into_iter()

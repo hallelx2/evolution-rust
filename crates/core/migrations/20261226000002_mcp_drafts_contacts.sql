@@ -1,7 +1,7 @@
 -- Slice 2: MCP contact notes, draft-gated outbound sends, and per-instance
--- auto-send policy. Version 2 sorts before the Slice 1 timestamp migration on
--- a fresh database, so these tables do not declare foreign keys to Slice 1
--- tables. Application code still resolves tenant/instance ownership through
+-- auto-send policy. Version 20261226000002 sorts after Slice 1's
+-- 20261226000001_init.sql so a fresh database applies init first.
+-- Application code still resolves tenant/instance ownership through
 -- AuthScope before every read or write.
 
 CREATE TABLE IF NOT EXISTS contact_notes (

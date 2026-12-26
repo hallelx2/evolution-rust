@@ -1,44 +1,59 @@
 use chrono::{DateTime, Utc};
 use serde_json::json;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
+use std::collections::HashMap;
 use std::str::FromStr;
+use std::sync::{Arc, RwLock};
 
 use crate::auth::{generate_token, hash_token};
 use crate::error::{CoreError, Result};
 use crate::ids::{
     AuditLogId, ContactNoteId, InstanceId, OrganizationId, StagedSendId, TenantId, TokenId,
 };
+use crate::inbox::WebhookInstanceAuth;
 use crate::models::{
     AuditLog, AuthContext, AuthScope, ContactNote, IssuedToken, Organization, ScopeKind,
     ScopedToken, StagedSend, StagedSendStatus, Tenant, WhatsAppInstance,
 };
 
+const AUTH_CACHE_CAPACITY: usize = 4096;
+
 #[derive(Clone)]
 pub struct Store {
     pool: SqlitePool,
+    auth_cache: Arc<RwLock<HashMap<String, AuthContext>>>,
+    webhook_cache: Arc<RwLock<HashMap<InstanceId, WebhookInstanceAuth>>>,
 }
 
 impl Store {
     pub async fn connect(database_url: &str) -> Result<Self> {
+        let memory = database_url.contains(":memory:");
         let mut options = SqliteConnectOptions::from_str(database_url)
             .map_err(CoreError::Database)?
             .create_if_missing(true)
             .foreign_keys(true)
-            .busy_timeout(std::time::Duration::from_secs(5));
-        if !database_url.contains(":memory:") {
-            options = options.journal_mode(SqliteJournalMode::Wal);
+            .busy_timeout(std::time::Duration::from_secs(5))
+            .synchronous(SqliteSynchronous::Normal)
+            .pragma("cache_size", "-16000")
+            .pragma("temp_store", "MEMORY");
+        if !memory {
+            options = options
+                .journal_mode(SqliteJournalMode::Wal)
+                .pragma("mmap_size", "67108864");
         }
-        let max_connections = if database_url.contains(":memory:") {
-            1
-        } else {
-            5
-        };
+        // WAL allows concurrent readers while writes stay serialized on one
+        // SQLite writer. Keep in-memory pools single-connection.
+        let max_connections = if memory { 1 } else { 8 };
         let pool = SqlitePoolOptions::new()
             .max_connections(max_connections)
             .connect_with(options)
             .await?;
-        let store = Self { pool };
+        let store = Self {
+            pool,
+            auth_cache: Arc::new(RwLock::new(HashMap::new())),
+            webhook_cache: Arc::new(RwLock::new(HashMap::new())),
+        };
         store.migrate().await?;
         Ok(store)
     }
@@ -173,6 +188,9 @@ impl Store {
             return Err(CoreError::Unauthorized);
         }
         let token_hash = hash_token(raw_token);
+        if let Some(cached) = self.cached_auth(&token_hash) {
+            return Ok(cached);
+        }
         let row = sqlx::query(
             "SELECT id, scope_kind, organization_id, tenant_id, revoked_at
              FROM scoped_tokens WHERE token_hash = ?",
@@ -185,6 +203,7 @@ impl Store {
         };
         let revoked_at: Option<String> = row.try_get("revoked_at")?;
         if revoked_at.is_some() {
+            self.invalidate_auth_hash(&token_hash);
             return Err(CoreError::Unauthorized);
         }
         let token_id = parse_id::<TokenId>(row.try_get::<String, _>("id")?)?;
@@ -208,7 +227,108 @@ impl Store {
                 return Err(CoreError::Invalid(format!("unknown scope_kind {other}")));
             }
         };
-        Ok(AuthContext { token_id, scope })
+        let context = AuthContext { token_id, scope };
+        self.cache_auth(token_hash, context);
+        Ok(context)
+    }
+
+    /// Revoke a scoped token and drop any cached authorization immediately.
+    pub async fn revoke_token(&self, token_id: TokenId) -> Result<()> {
+        let row = sqlx::query("SELECT token_hash FROM scoped_tokens WHERE id = ?")
+            .bind(token_id.to_string())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(CoreError::NotFound)?;
+        let token_hash: String = row.try_get("token_hash")?;
+        sqlx::query("UPDATE scoped_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL")
+            .bind(Utc::now().to_rfc3339())
+            .bind(token_id.to_string())
+            .execute(&self.pool)
+            .await?;
+        self.invalidate_auth_hash(&token_hash);
+        Ok(())
+    }
+
+    fn cached_auth(&self, token_hash: &str) -> Option<AuthContext> {
+        self.auth_cache
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(token_hash)
+            .copied()
+    }
+
+    fn cache_auth(&self, token_hash: String, context: AuthContext) {
+        let mut cache = self
+            .auth_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cache.len() >= AUTH_CACHE_CAPACITY && !cache.contains_key(&token_hash) {
+            cache.clear();
+        }
+        cache.insert(token_hash, context);
+    }
+
+    fn invalidate_auth_hash(&self, token_hash: &str) {
+        self.auth_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(token_hash);
+    }
+
+    pub(crate) fn cached_webhook_auth(
+        &self,
+        instance_id: InstanceId,
+    ) -> Option<WebhookInstanceAuth> {
+        self.webhook_cache
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&instance_id)
+            .cloned()
+    }
+
+    pub(crate) fn cache_webhook_auth(&self, instance_id: InstanceId, auth: WebhookInstanceAuth) {
+        let mut cache = self
+            .webhook_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cache.len() >= AUTH_CACHE_CAPACITY && !cache.contains_key(&instance_id) {
+            cache.clear();
+        }
+        cache.insert(instance_id, auth);
+    }
+
+    pub(crate) fn invalidate_webhook_auth(&self, instance_id: InstanceId) {
+        self.webhook_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&instance_id);
+    }
+
+    pub async fn get_instances_by_ids(
+        &self,
+        ids: &[InstanceId],
+    ) -> Result<HashMap<InstanceId, WhatsAppInstance>> {
+        let mut found = HashMap::new();
+        if ids.is_empty() {
+            return Ok(found);
+        }
+        let mut builder = sqlx::QueryBuilder::new(
+            "SELECT id, organization_id, tenant_id, name, engine_name, status, created_at
+             FROM whatsapp_instances WHERE id IN (",
+        );
+        {
+            let mut separated = builder.separated(", ");
+            for id in ids {
+                separated.push_bind(id.to_string());
+            }
+        }
+        builder.push(")");
+        let rows = builder.build().fetch_all(&self.pool).await?;
+        for row in rows {
+            let instance = instance_from_row(&row)?;
+            found.insert(instance.id, instance);
+        }
+        Ok(found)
     }
 
     pub async fn get_organization(&self, scope: AuthScope) -> Result<Organization> {
@@ -419,7 +539,7 @@ impl Store {
         .bind(&entry.action)
         .bind(&entry.resource_type)
         .bind(&entry.resource_id)
-        .bind(entry.details.to_string())
+        .bind(serde_json::to_string(&entry.details).unwrap_or_else(|_| "{}".into()))
         .bind(entry.created_at.to_rfc3339())
         .execute(&self.pool)
         .await?;
@@ -671,6 +791,114 @@ impl Store {
             return Err(CoreError::Forbidden);
         }
         Ok(staged)
+    }
+
+    pub async fn list_staged_sends(
+        &self,
+        scope: AuthScope,
+        status: Option<StagedSendStatus>,
+    ) -> Result<Vec<StagedSend>> {
+        let rows = match (scope, status) {
+            (
+                AuthScope::Tenant {
+                    organization_id,
+                    tenant_id,
+                },
+                Some(status),
+            ) => {
+                sqlx::query(
+                    "SELECT id, organization_id, tenant_id, instance_id, to_jid, body, status,
+                            created_by_token_id, created_at, updated_at
+                     FROM staged_sends
+                     WHERE organization_id = ? AND tenant_id = ? AND status = ?
+                     ORDER BY created_at",
+                )
+                .bind(organization_id.to_string())
+                .bind(tenant_id.to_string())
+                .bind(status.as_str())
+                .fetch_all(&self.pool)
+                .await?
+            }
+            (
+                AuthScope::Tenant {
+                    organization_id,
+                    tenant_id,
+                },
+                None,
+            ) => {
+                sqlx::query(
+                    "SELECT id, organization_id, tenant_id, instance_id, to_jid, body, status,
+                            created_by_token_id, created_at, updated_at
+                     FROM staged_sends
+                     WHERE organization_id = ? AND tenant_id = ?
+                     ORDER BY created_at",
+                )
+                .bind(organization_id.to_string())
+                .bind(tenant_id.to_string())
+                .fetch_all(&self.pool)
+                .await?
+            }
+            (AuthScope::Overseer { organization_id }, Some(status)) => {
+                sqlx::query(
+                    "SELECT id, organization_id, tenant_id, instance_id, to_jid, body, status,
+                            created_by_token_id, created_at, updated_at
+                     FROM staged_sends
+                     WHERE organization_id = ? AND status = ?
+                     ORDER BY created_at",
+                )
+                .bind(organization_id.to_string())
+                .bind(status.as_str())
+                .fetch_all(&self.pool)
+                .await?
+            }
+            (AuthScope::Overseer { organization_id }, None) => {
+                sqlx::query(
+                    "SELECT id, organization_id, tenant_id, instance_id, to_jid, body, status,
+                            created_by_token_id, created_at, updated_at
+                     FROM staged_sends
+                     WHERE organization_id = ?
+                     ORDER BY created_at",
+                )
+                .bind(organization_id.to_string())
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+        rows.iter().map(staged_send_from_row).collect()
+    }
+
+    pub async fn set_staged_send_status(
+        &self,
+        scope: AuthScope,
+        staged_id: StagedSendId,
+        from: StagedSendStatus,
+        to: StagedSendStatus,
+    ) -> Result<StagedSend> {
+        let staged = self.get_staged_send(scope, staged_id).await?;
+        if staged.status != from {
+            return Err(CoreError::Conflict(format!(
+                "staged send is {}, expected {}",
+                staged.status.as_str(),
+                from.as_str()
+            )));
+        }
+        let result = sqlx::query(
+            "UPDATE staged_sends SET status = ?, updated_at = ?
+             WHERE id = ? AND tenant_id = ? AND status = ?",
+        )
+        .bind(to.as_str())
+        .bind(Utc::now().to_rfc3339())
+        .bind(staged.id.to_string())
+        .bind(staged.tenant_id.to_string())
+        .bind(from.as_str())
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(CoreError::Conflict(
+                "staged send status changed concurrently".into(),
+            ));
+        }
+        self.get_staged_send(scope, staged_id).await
     }
 
     async fn assert_scope_exists(&self, scope: AuthScope) -> Result<()> {

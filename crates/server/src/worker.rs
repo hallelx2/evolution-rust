@@ -95,9 +95,16 @@ pub async fn process_due_jobs(
         .reclaim_stale_claims(now - ChronoDuration::seconds(30))
         .await?;
     let jobs = state.store.list_claimable_jobs(config.batch_size).await?;
+    let mut instance_ids = Vec::new();
+    for job in &jobs {
+        if !instance_ids.contains(&job.instance_id) {
+            instance_ids.push(job.instance_id);
+        }
+    }
+    let instances = state.store.get_instances_by_ids(&instance_ids).await?;
     let mut tick = WorkerTick::default();
     for job in jobs {
-        match process_one_job(state, config, &job, now).await {
+        match process_one_job(state, config, &job, now, instances.get(&job.instance_id)).await {
             Ok(JobOutcome::Sent) => {
                 tick.claimed += 1;
                 tick.sent += 1;
@@ -135,14 +142,21 @@ async fn process_one_job(
     config: &WorkerConfig,
     job: &OutboundJob,
     now: chrono::DateTime<Utc>,
+    preloaded: Option<&evolution_core::WhatsAppInstance>,
 ) -> evolution_core::Result<JobOutcome> {
-    let instance = match load_instance(state, job).await {
-        Ok(instance) => instance,
-        Err(_) => return Ok(JobOutcome::Deferred),
+    let loaded;
+    let instance = if let Some(instance) = preloaded {
+        instance
+    } else {
+        loaded = match load_instance(state, job).await {
+            Ok(instance) => instance,
+            Err(_) => return Ok(JobOutcome::Deferred),
+        };
+        &loaded
     };
     let limit = state
         .store
-        .ensure_instance_rate_limit(&instance, &RateLimitDefaults::default())
+        .ensure_instance_rate_limit(instance, &RateLimitDefaults::default())
         .await?;
 
     if limit.paused || limit.circuit_open {

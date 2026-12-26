@@ -1,4 +1,6 @@
-use axum::body::Body;
+use std::borrow::Cow;
+
+use axum::body::{Body, Bytes};
 use axum::extract::Request;
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -20,14 +22,14 @@ pub fn serve_path(path: &str) -> Response {
     let trimmed = path.trim_start_matches('/');
     if !trimmed.is_empty() {
         if let Some(file) = UiAssets::get(trimmed) {
-            return asset_response(trimmed, file.data.into_owned());
+            return asset_response(trimmed, file.data);
         }
         if trimmed.contains('.') {
             return StatusCode::NOT_FOUND.into_response();
         }
     }
     match UiAssets::get("index.html") {
-        Some(file) => asset_response("index.html", file.data.into_owned()),
+        Some(file) => asset_response("index.html", file.data),
         None => (
             StatusCode::SERVICE_UNAVAILABLE,
             "embedded Overseer UI is missing",
@@ -50,9 +52,13 @@ fn is_reserved_path(path: &str) -> bool {
         || path.starts_with("/mcp/")
 }
 
-fn asset_response(path: &str, bytes: Vec<u8>) -> Response {
+fn asset_response(path: &str, data: Cow<'static, [u8]>) -> Response {
     let mime = mime_guess::from_path(path).first_or_octet_stream();
-    let mut response = Response::new(Body::from(bytes));
+    let body = match data {
+        Cow::Borrowed(bytes) => Body::from(Bytes::from_static(bytes)),
+        Cow::Owned(bytes) => Body::from(bytes),
+    };
+    let mut response = Response::new(body);
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_str(mime.as_ref())

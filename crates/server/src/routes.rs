@@ -22,6 +22,7 @@ pub fn api_router() -> Router<AppState> {
             get(list_tenant_instances).post(create_instance),
         )
         .route("/api/instances", get(list_instances))
+        .route("/api/fleet/status", get(fleet_status))
         .route("/api/instances/{instance_id}", get(get_instance))
         .route("/api/instances/{instance_id}/status", get(instance_status))
         .route("/api/instances/{instance_id}/chats", get(list_chats))
@@ -124,6 +125,34 @@ async fn list_instances(
     auth: AuthContext,
 ) -> ApiResult<Json<Vec<WhatsAppInstance>>> {
     Ok(Json(state.store.list_instances(auth.scope, None).await?))
+}
+
+async fn fleet_status(
+    State(state): State<AppState>,
+    auth: AuthContext,
+) -> ApiResult<Json<std::collections::HashMap<String, InstanceStatus>>> {
+    let instances = state.store.list_instances(auth.scope, None).await?;
+    let mut tasks = tokio::task::JoinSet::new();
+    for instance in instances {
+        let engine = state.engine.clone();
+        tasks.spawn(async move {
+            let status = engine
+                .instance_status(&instance.engine_name)
+                .await
+                .unwrap_or(InstanceStatus {
+                    instance_name: instance.engine_name.clone(),
+                    state: instance.status.clone(),
+                });
+            (instance.id.to_string(), status)
+        });
+    }
+    let mut statuses = std::collections::HashMap::with_capacity(tasks.len());
+    while let Some(result) = tasks.join_next().await {
+        let (id, status) =
+            result.map_err(|err| crate::error::ApiError::internal(err.to_string()))?;
+        statuses.insert(id, status);
+    }
+    Ok(Json(statuses))
 }
 
 async fn list_tenant_instances(

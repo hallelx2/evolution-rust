@@ -1,3 +1,4 @@
+use axum::serve::ListenerExt;
 use evolution_core::Store;
 use evolution_server::{app, engine_from_env, worker, AppState};
 use tokio::net::TcpListener;
@@ -31,7 +32,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         worker::spawn_worker(state.clone(), worker::WorkerConfig::from_env());
     }
 
-    let listener = TcpListener::bind(&bind_addr).await?;
+    let listener = TcpListener::bind(&bind_addr).await?.tap_io(|tcp_stream| {
+        if let Err(err) = tcp_stream.set_nodelay(true) {
+            tracing::warn!("failed to enable TCP_NODELAY: {err}");
+        }
+    });
     tracing::info!("listening on {bind_addr}");
     axum::serve(listener, app(state)).await?;
     Ok(())

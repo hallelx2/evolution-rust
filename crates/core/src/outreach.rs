@@ -413,6 +413,7 @@ impl Store {
             ));
         }
         let mut inserted = Vec::new();
+        let mut tx = self.pool().begin().await?;
         for raw in recipients {
             let recipient = raw.trim();
             if recipient.is_empty() {
@@ -435,7 +436,7 @@ impl Store {
             .bind(row.tenant_id.to_string())
             .bind(&row.recipient)
             .bind(row.created_at.to_rfc3339())
-            .execute(self.pool())
+            .execute(&mut *tx)
             .await
             {
                 Ok(_) => inserted.push(row),
@@ -443,6 +444,7 @@ impl Store {
                 Err(err) => return Err(err.into()),
             }
         }
+        tx.commit().await?;
         Ok(inserted)
     }
 
@@ -461,10 +463,11 @@ impl Store {
         if steps.is_empty() {
             return Err(CoreError::Invalid("at least one step is required".into()));
         }
+        let mut tx = self.pool().begin().await?;
         sqlx::query("DELETE FROM campaign_steps WHERE campaign_id = ? AND tenant_id = ?")
             .bind(campaign.id.to_string())
             .bind(campaign.tenant_id.to_string())
-            .execute(self.pool())
+            .execute(&mut *tx)
             .await?;
         let mut drafted = Vec::new();
         for (index, (body, delay_secs)) in steps.iter().enumerate() {
@@ -495,10 +498,11 @@ impl Store {
             .bind(&step.body)
             .bind(step.delay_secs)
             .bind(step.created_at.to_rfc3339())
-            .execute(self.pool())
+            .execute(&mut *tx)
             .await?;
             drafted.push(step);
         }
+        tx.commit().await?;
         Ok(drafted)
     }
 
@@ -569,6 +573,35 @@ impl Store {
         .await?;
         if result.rows_affected() == 0 {
             return Err(CoreError::Conflict("campaign is no longer in draft".into()));
+        }
+        self.get_campaign(scope, campaign_id).await
+    }
+
+    pub async fn reject_campaign_submission(
+        &self,
+        scope: AuthScope,
+        campaign_id: CampaignId,
+    ) -> Result<Campaign> {
+        let campaign = self.get_campaign(scope, campaign_id).await?;
+        if campaign.status != CampaignStatus::Draft || !campaign.submitted_for_approval {
+            return Err(CoreError::Conflict(
+                "only submitted draft campaigns can be rejected".into(),
+            ));
+        }
+        let result = sqlx::query(
+            "UPDATE campaigns
+             SET submitted_for_approval = 0, updated_at = ?
+             WHERE id = ? AND tenant_id = ? AND status = 'draft' AND submitted_for_approval = 1",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(campaign.id.to_string())
+        .bind(campaign.tenant_id.to_string())
+        .execute(self.pool())
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(CoreError::Conflict(
+                "campaign submission changed concurrently".into(),
+            ));
         }
         self.get_campaign(scope, campaign_id).await
     }
@@ -711,6 +744,7 @@ impl Store {
         .fetch_all(self.pool())
         .await?;
         let now = Utc::now().to_rfc3339();
+        let mut tx = self.pool().begin().await?;
         for recipient_row in recipients {
             let recipient: String = recipient_row.try_get("recipient")?;
             for step_row in &steps {
@@ -736,7 +770,7 @@ impl Store {
                 .bind(&key)
                 .bind(&now)
                 .bind(&now)
-                .execute(self.pool())
+                .execute(&mut *tx)
                 .await
                 {
                     Ok(_) => {}
@@ -745,6 +779,7 @@ impl Store {
                 }
             }
         }
+        tx.commit().await?;
         Ok(())
     }
 

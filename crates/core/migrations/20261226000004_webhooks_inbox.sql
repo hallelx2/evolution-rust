@@ -1,7 +1,6 @@
 -- Slice 4: inbound webhook inbox, per-instance secrets, and agent subscriptions.
--- Version 4 sorts before the timestamped bootstrap schema, so these tables
--- intentionally omit foreign keys. Application code resolves instances and
--- tenants after webhook authentication.
+-- Version 20261226000004 sorts after Slice 1 init and Slice 3 outreach.
+-- Application code resolves instances and tenants after webhook authentication.
 
 CREATE TABLE IF NOT EXISTS instance_webhook_secrets (
     instance_id TEXT PRIMARY KEY NOT NULL,

@@ -37,6 +37,8 @@ pub struct NewInboundMessage {
     pub text: Option<String>,
     pub message_timestamp: Option<i64>,
     pub payload: serde_json::Value,
+    /// Pre-serialized payload JSON. When present, insert skips a second encode.
+    pub payload_json: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -106,9 +108,15 @@ impl Store {
         &self,
         instance_id: InstanceId,
     ) -> Result<WebhookInstanceAuth> {
+        if let Some(cached) = self.cached_webhook_auth(instance_id) {
+            return Ok(cached);
+        }
         let row = sqlx::query(
-            "SELECT id, organization_id, tenant_id, name, engine_name, status, created_at
-             FROM whatsapp_instances WHERE id = ?",
+            "SELECT i.id, i.organization_id, i.tenant_id, i.name, i.engine_name, i.status,
+                    i.created_at, s.secret
+             FROM whatsapp_instances i
+             LEFT JOIN instance_webhook_secrets s ON s.instance_id = i.id
+             WHERE i.id = ?",
         )
         .bind(instance_id.to_string())
         .fetch_optional(self.pool())
@@ -123,12 +131,10 @@ impl Store {
             status: row.try_get("status")?,
             created_at: parse_time(row.try_get::<String, _>("created_at")?)?,
         };
-        let secret: Option<String> =
-            sqlx::query_scalar("SELECT secret FROM instance_webhook_secrets WHERE instance_id = ?")
-                .bind(instance.id.to_string())
-                .fetch_optional(self.pool())
-                .await?;
-        Ok(WebhookInstanceAuth { instance, secret })
+        let secret: Option<String> = row.try_get("secret")?;
+        let auth = WebhookInstanceAuth { instance, secret };
+        self.cache_webhook_auth(instance_id, auth.clone());
+        Ok(auth)
     }
 
     pub async fn rotate_webhook_secret(
@@ -150,6 +156,7 @@ impl Store {
         .bind(&now)
         .execute(self.pool())
         .await?;
+        self.invalidate_webhook_auth(instance.id);
         Ok((instance, secret))
     }
 
@@ -169,6 +176,7 @@ impl Store {
         .bind(&now)
         .execute(self.pool())
         .await?;
+        self.invalidate_webhook_auth(instance_id);
         Ok(())
     }
 
@@ -195,7 +203,9 @@ impl Store {
         .bind(&incoming.push_name)
         .bind(&incoming.text)
         .bind(incoming.message_timestamp)
-        .bind(incoming.payload.to_string())
+        .bind(incoming.payload_json.clone().unwrap_or_else(|| {
+            serde_json::to_string(&incoming.payload).unwrap_or_else(|_| "{}".into())
+        }))
         .bind(created_at.to_rfc3339())
         .execute(self.pool())
         .await?;
@@ -482,7 +492,7 @@ impl Store {
         .bind(delivery.organization_id.to_string())
         .bind(delivery.tenant_id.to_string())
         .bind(&delivery.event_type)
-        .bind(delivery.payload.to_string())
+        .bind(serde_json::to_string(&delivery.payload).unwrap_or_else(|_| "{}".into()))
         .bind(&delivery.status)
         .bind(delivery.attempts)
         .bind(delivery.last_status_code)

@@ -1,5 +1,6 @@
-//! HTTP control plane: scoped bearer auth, tenant isolation, and WhatsAppEngine routing.
+//! HTTP control plane: scoped bearer auth, tenant isolation, WhatsAppEngine routing, MCP, and webhooks.
 
+mod approvals;
 mod auth;
 mod error;
 mod mcp;
@@ -83,6 +84,7 @@ fn pooled_http_client() -> reqwest::Client {
         .pool_idle_timeout(std::time::Duration::from_secs(90))
         .pool_max_idle_per_host(32)
         .tcp_keepalive(std::time::Duration::from_secs(30))
+        .tcp_nodelay(true)
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
 }
@@ -90,6 +92,7 @@ fn pooled_http_client() -> reqwest::Client {
 pub fn app(state: AppState) -> Router {
     let authenticated = routes::api_router()
         .merge(outreach_routes::api_router())
+        .merge(approvals::api_router())
         .merge(webhooks::api_router())
         .merge(mcp::router())
         .layer(middleware::from_fn_with_state(

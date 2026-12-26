@@ -300,15 +300,51 @@ def measure_ops(ops: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def rust_burst(base: str, token: str, instance_id: str, pid: int) -> dict[str, Any]:
+def rotate_webhook_secret(base: str, token: str, instance_id: str) -> str:
+    status, body, _ = http_json(
+        "POST",
+        f"{base}/api/instances/{instance_id}/webhook-secret",
+        headers=rust_headers(token),
+    )
+    if status not in (200, 201) or not isinstance(body, dict) or "secret" not in body:
+        raise RuntimeError(f"webhook secret rotate failed: {status} {body}")
+    return str(body["secret"])
+
+
+def rust_burst(
+    base: str, token: str, instance_id: str, pid: int, webhook_secret: str
+) -> dict[str, Any]:
     headers = rust_headers(token)
+    # Keep /api/* writes in the measurement mix, then exercise the real
+    # inbound webhook router for the burst itself.
+    status, body, _ = http_json(
+        "POST",
+        f"{base}/api/instances/{instance_id}/messages",
+        headers=headers,
+        body={"to": "5511999999999", "text": "burst-api-warmup"},
+    )
+    if status >= 400:
+        raise RuntimeError(f"api burst warmup failed: {status} {body}")
+    webhook_headers = {"x-webhook-secret": webhook_secret}
     return run_burst(
         pid,
         lambda i: http_json(
             "POST",
-            f"{base}/api/instances/{instance_id}/messages",
-            headers=headers,
-            body={"to": "5511999999999", "text": f"burst-{i}"},
+            f"{base}/webhooks/evolution/{instance_id}",
+            headers=webhook_headers,
+            body={
+                "event": "messages.upsert",
+                "data": {
+                    "key": {
+                        "remoteJid": CHAT_ID,
+                        "fromMe": False,
+                        "id": f"burst-{i}",
+                    },
+                    "pushName": "Bench",
+                    "message": {"conversation": f"burst-{i}"},
+                    "messageTimestamp": 1700000000 + i,
+                },
+            },
         ),
     )
 
@@ -374,6 +410,7 @@ def scale_rust(binary: Path) -> dict[str, Any]:
                 "DATABASE_URL": f"sqlite:{db}?mode=rwc",
                 "WHATSAPP_ENGINE": "mock",
                 "BOOTSTRAP_SECRET": "bench-secret",
+                "WORKER_DISABLED": "1",
                 "RUST_LOG": "error",
             }
         )
@@ -512,7 +549,7 @@ def write_markdown(report: dict[str, Any]) -> str:
         "- Latency: sequential HTTP samples after one warmup; p50/p95/p99 use linear interpolation.",
         "- RSS: `/proc/<pid>/status` `VmRSS` after instance create (idle) and after status+chat reads (active).",
         "- Burst: 200 sequential writes. Node uses `POST /webhook/messages`. "
-        "evolution-rust uses authenticated `POST /api/instances/{id}/messages` because the Slice 4 webhook router is not on `main` yet.",
+        "evolution-rust uses authenticated `POST /webhooks/evolution/{instance_id}` after warming `/api/*`.",
         "- Cold start: spawn process to first `/health` 200.",
         "- Artifact size: release binary vs `node` executable plus the baseline script.",
         "",
@@ -590,6 +627,7 @@ def main() -> int:
             "DATABASE_URL": f"sqlite:{rust_db}?mode=rwc",
             "WHATSAPP_ENGINE": "mock",
             "BOOTSTRAP_SECRET": "bench-secret",
+            "WORKER_DISABLED": "1",
             "RUST_LOG": "error",
         }
     )
@@ -609,8 +647,15 @@ def main() -> int:
         rust_latency = measure_rust_latency(
             rust_base, boot["tenant_token"], rust_ids[0]
         )
+        webhook_secret = rotate_webhook_secret(
+            rust_base, boot["tenant_token"], rust_ids[0]
+        )
         rust_burst_stats = rust_burst(
-            rust_base, boot["tenant_token"], rust_ids[0], rust_proc.pid
+            rust_base,
+            boot["tenant_token"],
+            rust_ids[0],
+            rust_proc.pid,
+            webhook_secret,
         )
 
         if remote_node:

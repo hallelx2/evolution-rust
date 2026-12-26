@@ -183,19 +183,12 @@ function FleetView({ me }: { me: Me }) {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    Promise.all([api.organization(), api.tenants(), api.instances()])
-      .then(([organization, tenantRows, instanceRows]) => {
+    Promise.all([api.organization(), api.tenants(), api.instances(), api.fleetStatus()])
+      .then(([organization, tenantRows, instanceRows, statusRows]) => {
         setOrg(organization);
         setTenants(tenantRows);
         setInstances(instanceRows);
-        instanceRows.forEach((instance) => {
-          api
-            .instanceStatus(instance.id)
-            .then((status) =>
-              setStatuses((current) => ({ ...current, [instance.id]: status })),
-            )
-            .catch(() => undefined);
-        });
+        setStatuses(statusRows);
       })
       .catch((err: unknown) =>
         setError(err instanceof Error ? err.message : "Failed to load fleet"),
@@ -475,8 +468,8 @@ function InboxView({ me }: { me: Me }) {
 }
 
 function OutreachView() {
-  const [campaigns, setCampaigns] = useState<Campaign[] | null>(null);
-  const [slots, setSlots] = useState<CalendarSlot[] | null>(null);
+  const [campaigns, setCampaigns] = useState<Campaign[]>([]);
+  const [slots, setSlots] = useState<CalendarSlot[]>([]);
   const [mode, setMode] = useState<"week" | "month">("week");
   const [error, setError] = useState<string | null>(null);
 
@@ -497,7 +490,9 @@ function OutreachView() {
     const date = new Date(today);
     date.setDate(today.getDate() + index);
     const key = date.toISOString().slice(0, 10);
-    const items = (slots ?? []).filter((slot) => slot.scheduled_for?.startsWith(key));
+    const items = slots.filter((slot) =>
+      (slot.scheduled_at ?? slot.scheduled_for)?.startsWith(key),
+    );
     return { key, label: date.toLocaleDateString(undefined, { weekday: "short", day: "numeric" }), items };
   });
 
@@ -506,11 +501,11 @@ function OutreachView() {
       <Header
         kicker="Outreach"
         title="Campaigns and content calendar"
-        copy="Pipeline status and scheduled slots appear here when the campaigns slice is available."
+        copy="Live campaign pipeline and scheduled calendar slots from this control plane."
       />
       {error ? <Banner>{error}</Banner> : null}
-      {campaigns === null ? (
-        <EmptySlice name="Campaign API" />
+      {campaigns.length === 0 && !error ? (
+        <p className="text-sm text-slate-500">No campaigns yet.</p>
       ) : (
         <div className="grid gap-3 md:grid-cols-3">
           {["draft", "approved", "scheduled", "sending", "paused", "completed"].map((status) => (
@@ -545,8 +540,8 @@ function OutreachView() {
           ))}
         </div>
       </div>
-      {slots === null ? (
-        <EmptySlice name="Calendar API" />
+      {slots.length === 0 && campaigns.length === 0 ? (
+        <p className="text-sm text-slate-500">No calendar slots planned yet.</p>
       ) : (
         <div className={`grid gap-2 ${mode === "week" ? "md:grid-cols-7" : "md:grid-cols-5"}`}>
           {cells.map((cell) => (
@@ -566,7 +561,7 @@ function OutreachView() {
 }
 
 function ApprovalsView() {
-  const [items, setItems] = useState<Approval[] | null>(null);
+  const [items, setItems] = useState<Approval[]>([]);
   const [error, setError] = useState<string | null>(null);
 
   async function reload() {
@@ -598,9 +593,7 @@ function ApprovalsView() {
         copy="Review outbound drafts before they leave the fleet."
       />
       {error ? <Banner>{error}</Banner> : null}
-      {items === null ? (
-        <EmptySlice name="Approval API" />
-      ) : items.length === 0 ? (
+      {items.length === 0 ? (
         <p className="text-sm text-slate-500">No staged sends waiting for review.</p>
       ) : (
         <div className="space-y-3">
@@ -760,15 +753,6 @@ function Banner({ children }: { children: ReactNode }) {
     <p className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-200">
       {children}
     </p>
-  );
-}
-
-function EmptySlice({ name }: { name: string }) {
-  return (
-    <div className="rounded-2xl border border-dashed border-slate-700 bg-slate-950/40 p-5 text-sm text-slate-400">
-      {name} is not available on this binary yet. The view will populate automatically
-      when that slice is merged.
-    </div>
   );
 }
 

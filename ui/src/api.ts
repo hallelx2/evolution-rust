@@ -69,6 +69,7 @@ export type CalendarSlot = {
   id: string;
   title: string;
   status: string;
+  scheduled_at?: string;
   scheduled_for?: string;
   tenant_id?: string;
 };
@@ -120,23 +121,12 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   return data as T;
 }
 
-export async function optional<T>(path: string): Promise<T | null> {
-  try {
-    return await request<T>(path);
-  } catch (error) {
-    if (error instanceof ApiError && (error.status === 404 || error.status === 405)) {
-      return null;
-    }
-    throw error;
-  }
-}
-
 export const api = {
   me: () => request<Me>("/api/me"),
   organization: () => request<Organization>("/api/organization"),
   tenants: () => request<Tenant[]>("/api/tenants"),
   instances: () => request<Instance[]>("/api/instances"),
-  instanceStatus: (id: string) => request<InstanceStatus>(`/api/instances/${id}/status`),
+  fleetStatus: () => request<Record<string, InstanceStatus>>("/api/fleet/status"),
   instanceQr: (id: string) => request<PairingQr>(`/api/instances/${id}/qr`),
   chats: (id: string) => request<Chat[]>(`/api/instances/${id}/chats`),
   messages: (id: string, chatId: string) =>
@@ -148,9 +138,9 @@ export const api = {
       tenantId ? `/api/inbound-messages?tenant_id=${tenantId}` : "/api/inbound-messages",
     ),
   auditLogs: () => request<AuditLog[]>("/api/audit-logs"),
-  campaigns: () => optional<Campaign[]>("/api/campaigns"),
-  calendar: () => optional<CalendarSlot[]>("/api/calendar"),
-  approvals: () => optional<Approval[]>("/api/approvals"),
+  campaigns: () => request<Campaign[]>("/api/campaigns"),
+  calendar: () => request<CalendarSlot[]>("/api/calendar"),
+  approvals: () => request<Approval[]>("/api/approvals"),
   decideApproval: (id: string, decision: "approve" | "reject") =>
     request<Approval>(`/api/approvals/${id}/${decision}`, { method: "POST" }),
 };

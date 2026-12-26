@@ -85,3 +85,27 @@ async fn api_webhooks_and_health_are_not_captured_by_spa() {
     let text = String::from_utf8_lossy(&bytes);
     assert!(!text.contains("<html"));
 }
+
+#[tokio::test]
+async fn hashed_ui_assets_are_immutable() {
+    let app = test_app().await;
+    let html = get(&app, "/").await.1;
+    let asset = html
+        .split("/assets/")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("index.html should reference a hashed asset");
+    let request = Request::builder()
+        .method("GET")
+        .uri(format!("/assets/{asset}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let cache = response
+        .headers()
+        .get("cache-control")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    assert_eq!(cache, "public, max-age=31536000, immutable");
+}

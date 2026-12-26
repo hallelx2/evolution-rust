@@ -53,6 +53,7 @@ impl CalendarSlotStatus {
             (self, to),
             (Self::Idea, Self::Drafted)
                 | (Self::Drafted, Self::Approved)
+                | (Self::Drafted, Self::Idea)
                 | (Self::Approved, Self::Queued)
                 | (Self::Queued, Self::Sent)
                 | (Self::Queued, Self::Failed)
@@ -270,6 +271,32 @@ impl Store {
         self.get_calendar_slot(scope, slot_id).await
     }
 
+    pub async fn reject_calendar_slot(
+        &self,
+        scope: AuthScope,
+        slot_id: CalendarSlotId,
+    ) -> Result<CalendarSlot> {
+        let slot = self.get_calendar_slot(scope, slot_id).await?;
+        self.transition_calendar_slot(
+            slot.tenant_id,
+            slot.id,
+            CalendarSlotStatus::Drafted,
+            CalendarSlotStatus::Idea,
+        )
+        .await?;
+        sqlx::query(
+            "UPDATE content_calendar_slots
+             SET body = NULL, updated_at = ?
+             WHERE id = ? AND tenant_id = ? AND status = 'idea'",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(slot.id.to_string())
+        .bind(slot.tenant_id.to_string())
+        .execute(self.pool())
+        .await?;
+        self.get_calendar_slot(scope, slot_id).await
+    }
+
     pub async fn approve_calendar_slot(
         &self,
         scope: AuthScope,
@@ -453,6 +480,7 @@ mod tests {
     fn calendar_legal_and_illegal_transitions() {
         assert!(CalendarSlotStatus::Idea.can_transition(CalendarSlotStatus::Drafted));
         assert!(CalendarSlotStatus::Drafted.can_transition(CalendarSlotStatus::Approved));
+        assert!(CalendarSlotStatus::Drafted.can_transition(CalendarSlotStatus::Idea));
         assert!(CalendarSlotStatus::Approved.can_transition(CalendarSlotStatus::Queued));
         assert!(CalendarSlotStatus::Queued.can_transition(CalendarSlotStatus::Sent));
         assert!(CalendarSlotStatus::Queued.can_transition(CalendarSlotStatus::Failed));

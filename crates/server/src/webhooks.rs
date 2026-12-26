@@ -62,6 +62,7 @@ async fn receive_evolution_webhook(
 
     let payload: Value = serde_json::from_slice(&body)
         .map_err(|_| ApiError::bad_request("webhook body must be JSON"))?;
+    let payload_json = std::str::from_utf8(&body).ok().map(str::to_string);
     if !is_messages_upsert(&payload) {
         return Ok((
             StatusCode::OK,
@@ -76,7 +77,9 @@ async fn receive_evolution_webhook(
     let mut inserted = 0usize;
     let mut duplicates = 0usize;
     for item in upsert_items(&payload) {
-        let Some(normalized) = normalize_upsert(&auth.instance, item, &payload) else {
+        let Some(normalized) =
+            normalize_upsert(&auth.instance, item, &payload, payload_json.clone())
+        else {
             continue;
         };
         let result = state.store.insert_inbound_message(normalized).await?;
@@ -415,6 +418,7 @@ fn normalize_upsert(
     instance: &evolution_core::WhatsAppInstance,
     item: &Value,
     envelope: &Value,
+    payload_json: Option<String>,
 ) -> Option<NewInboundMessage> {
     let key = item.get("key").unwrap_or(item);
     let provider_message_id = key
@@ -454,6 +458,7 @@ fn normalize_upsert(
         text,
         message_timestamp: timestamp,
         payload: envelope.clone(),
+        payload_json,
     })
 }
 
