@@ -6,6 +6,7 @@ pub mod calendar;
 pub mod engine;
 pub mod error;
 pub mod ids;
+pub mod inbox;
 pub mod models;
 pub mod outreach;
 pub mod store;
@@ -19,13 +20,18 @@ pub use anti_ban::{
 pub use auth::{generate_token, hash_token};
 pub use calendar::{CalendarSlot, CalendarSlotStatus, PlanSlotInput};
 pub use engine::{
-    Chat, EngineError, EvolutionAdapter, InstanceStatus, Message, MockEngine, SendTextRequest,
-    SentMessage, WhatsAppEngine,
+    Chat, EngineError, EvolutionAdapter, InstanceStatus, Message, MockEngine, PairingQr,
+    SendTextRequest, SentMessage, WhatsAppEngine,
 };
 pub use error::{CoreError, Result};
 pub use ids::{
     AuditLogId, CalendarSlotId, CampaignId, CampaignRecipientId, CampaignStepId, ContactNoteId,
-    InstanceId, OrganizationId, OutboundJobId, StagedSendId, TenantId, TokenId,
+    InboundMessageId, InstanceId, OrganizationId, OutboundJobId, StagedSendId, TenantId, TokenId,
+    WebhookDeliveryId, WebhookSubscriptionId,
+};
+pub use inbox::{
+    InboundMessage, InsertInboundResult, NewInboundMessage, WebhookDelivery, WebhookInstanceAuth,
+    WebhookSubscription,
 };
 pub use models::{
     AuditLog, AuthContext, AuthScope, ContactNote, IssuedToken, Organization, ScopeKind,

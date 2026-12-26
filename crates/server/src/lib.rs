@@ -5,11 +5,14 @@ mod error;
 mod mcp;
 mod outreach_routes;
 mod routes;
+mod ui;
+mod webhooks;
 pub mod worker;
 
 use std::sync::Arc;
 
 use axum::middleware;
+use axum::routing::get;
 use axum::Router;
 use evolution_core::{EvolutionAdapter, MockEngine, Store, WhatsAppEngine};
 
@@ -22,6 +25,7 @@ pub struct AppState {
     pub mock_engine: Option<MockEngine>,
     pub bootstrap_secret: Option<String>,
     pub mcp_service_secret: Option<String>,
+    pub http: reqwest::Client,
 }
 
 impl AppState {
@@ -32,6 +36,7 @@ impl AppState {
             mock_engine: None,
             bootstrap_secret: None,
             mcp_service_secret: None,
+            http: pooled_http_client(),
         }
     }
 
@@ -42,6 +47,7 @@ impl AppState {
             mock_engine: Some(mock),
             bootstrap_secret: None,
             mcp_service_secret: None,
+            http: pooled_http_client(),
         }
     }
 
@@ -52,16 +58,29 @@ impl AppState {
     }
 }
 
+fn pooled_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .pool_idle_timeout(std::time::Duration::from_secs(90))
+        .pool_max_idle_per_host(32)
+        .tcp_keepalive(std::time::Duration::from_secs(30))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
 pub fn app(state: AppState) -> Router {
     let authenticated = routes::api_router()
         .merge(outreach_routes::api_router())
+        .merge(webhooks::api_router())
         .merge(mcp::router())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_auth,
         ));
     routes::public_router()
+        .merge(webhooks::public_router())
         .merge(authenticated)
+        .route("/", get(ui::index))
+        .fallback(ui::spa_handler)
         .with_state(state)
 }
 

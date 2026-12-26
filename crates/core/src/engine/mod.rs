@@ -6,7 +6,9 @@ use async_trait::async_trait;
 
 pub use evolution::EvolutionAdapter;
 pub use mock::MockEngine;
-pub use types::{Chat, EngineError, InstanceStatus, Message, SendTextRequest, SentMessage};
+pub use types::{
+    Chat, EngineError, InstanceStatus, Message, PairingQr, SendTextRequest, SentMessage,
+};
 
 /// Pluggable WhatsApp backend. Future `WhatsappRustEngine` and `CloudApiAdapter`
 /// implementations sit behind this trait. Callers pass the engine-native
@@ -25,4 +27,13 @@ pub trait WhatsAppEngine: Send + Sync {
         instance_name: &str,
         request: SendTextRequest,
     ) -> Result<SentMessage, EngineError>;
+    async fn pairing_qr(&self, instance_name: &str) -> Result<PairingQr, EngineError> {
+        let status = self.instance_status(instance_name).await?;
+        Ok(PairingQr {
+            instance_name: status.instance_name,
+            state: status.state,
+            code: None,
+            base64: None,
+        })
+    }
 }

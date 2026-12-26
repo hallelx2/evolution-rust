@@ -56,6 +56,9 @@ typed_id!(CampaignRecipientId);
 typed_id!(CampaignStepId);
 typed_id!(CalendarSlotId);
 typed_id!(OutboundJobId);
+typed_id!(InboundMessageId);
+typed_id!(WebhookSubscriptionId);
+typed_id!(WebhookDeliveryId);
 
 #[cfg(test)]
 mod tests {
