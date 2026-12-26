@@ -5,7 +5,8 @@ use async_trait::async_trait;
 use tokio::sync::Mutex;
 
 use super::{
-    Chat, EngineError, InstanceStatus, Message, SendTextRequest, SentMessage, WhatsAppEngine,
+    Chat, EngineError, InstanceStatus, Message, PairingQr, SendTextRequest, SentMessage,
+    WhatsAppEngine,
 };
 
 #[derive(Debug, Default, Clone)]
@@ -135,6 +136,16 @@ impl WhatsAppEngine for MockEngine {
             id,
             chat_id,
             text: request.text,
+        })
+    }
+
+    async fn pairing_qr(&self, instance_name: &str) -> Result<PairingQr, EngineError> {
+        let status = self.instance_status(instance_name).await?;
+        Ok(PairingQr {
+            instance_name: instance_name.to_string(),
+            state: status.state,
+            code: Some(format!("MOCK-QR-{instance_name}")),
+            base64: None,
         })
     }
 }

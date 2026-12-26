@@ -1,0 +1,25 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Segoe UI", "Helvetica Neue", ui-sans-serif, system-ui, sans-serif;
+  --color-ink: #071018;
+  --color-panel: #0d1724;
+  --color-line: #1d2b3d;
+  --color-mint: #34d399;
+  --color-mint-dim: #065f46;
+}
+
+html,
+body,
+#root {
+  min-height: 100%;
+}
+
+body {
+  margin: 0;
+  background:
+    radial-gradient(1200px 500px at 10% -10%, rgba(16, 185, 129, 0.12), transparent 50%),
+    #071018;
+  color: #e5eef7;
+  font-family: var(--font-sans);
+}

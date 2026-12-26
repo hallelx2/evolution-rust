@@ -49,6 +49,9 @@ typed_id!(TenantId);
 typed_id!(InstanceId);
 typed_id!(TokenId);
 typed_id!(AuditLogId);
+typed_id!(InboundMessageId);
+typed_id!(WebhookSubscriptionId);
+typed_id!(WebhookDeliveryId);
 
 #[cfg(test)]
 mod tests {

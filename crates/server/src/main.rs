@@ -1,4 +1,4 @@
-use evolution_core::Store;
+use evolution_core::{MockEngine, Store};
 use evolution_server::{app, engine_from_env, AppState};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
@@ -13,8 +13,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite:evolution.db?mode=rwc".into());
     let bind_addr = std::env::var("BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let store = Store::connect(&database_url).await?;
-    let engine = engine_from_env().await.map_err(|err| err.to_string())?;
-    let mut state = AppState::new(store, engine);
+    let engine_kind = std::env::var("WHATSAPP_ENGINE").unwrap_or_else(|_| "mock".to_string());
+    let mut state = if engine_kind == "mock" {
+        AppState::with_mock(store.clone(), MockEngine::new())
+    } else {
+        let engine = engine_from_env().await.map_err(|err| err.to_string())?;
+        AppState::new(store.clone(), engine)
+    };
+    if let Some(mock) = &state.mock_engine {
+        for instance in store.list_instances_unscoped().await? {
+            mock.seed_instance(&instance.engine_name, "open").await;
+        }
+    }
     state.bootstrap_secret = std::env::var("BOOTSTRAP_SECRET").ok();
 
     let listener = TcpListener::bind(&bind_addr).await?;

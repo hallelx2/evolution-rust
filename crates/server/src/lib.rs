@@ -3,10 +3,13 @@
 mod auth;
 mod error;
 mod routes;
+mod ui;
+mod webhooks;
 
 use std::sync::Arc;
 
 use axum::middleware;
+use axum::routing::get;
 use axum::Router;
 use evolution_core::{EvolutionAdapter, MockEngine, Store, WhatsAppEngine};
 
@@ -18,6 +21,7 @@ pub struct AppState {
     pub engine: Arc<dyn WhatsAppEngine>,
     pub mock_engine: Option<MockEngine>,
     pub bootstrap_secret: Option<String>,
+    pub http: reqwest::Client,
 }
 
 impl AppState {
@@ -27,6 +31,7 @@ impl AppState {
             engine,
             mock_engine: None,
             bootstrap_secret: None,
+            http: reqwest::Client::new(),
         }
     }
 
@@ -36,6 +41,7 @@ impl AppState {
             engine: Arc::new(mock.clone()),
             mock_engine: Some(mock),
             bootstrap_secret: None,
+            http: reqwest::Client::new(),
         }
     }
 
@@ -47,12 +53,18 @@ impl AppState {
 }
 
 pub fn app(state: AppState) -> Router {
-    let authenticated = routes::api_router().layer(middleware::from_fn_with_state(
-        state.clone(),
-        auth::require_auth,
-    ));
+    let authenticated =
+        routes::api_router()
+            .merge(webhooks::api_router())
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                auth::require_auth,
+            ));
     routes::public_router()
+        .merge(webhooks::public_router())
         .merge(authenticated)
+        .route("/", get(ui::index))
+        .fallback(ui::spa_handler)
         .with_state(state)
 }
 

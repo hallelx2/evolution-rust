@@ -4,7 +4,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::{
-    Chat, EngineError, InstanceStatus, Message, SendTextRequest, SentMessage, WhatsAppEngine,
+    Chat, EngineError, InstanceStatus, Message, PairingQr, SendTextRequest, SentMessage,
+    WhatsAppEngine,
 };
 
 /// Evolution API `v2.3.7` REST adapter.
@@ -135,6 +136,28 @@ impl WhatsAppEngine for EvolutionAdapter {
             })))
             .await?;
         parse_sent(value, &request)
+    }
+
+    async fn pairing_qr(&self, instance_name: &str) -> Result<PairingQr, EngineError> {
+        let path = format!("/instance/connect/{instance_name}");
+        let value = self.send(self.client.get(self.url(&path))).await?;
+        let status = self.instance_status(instance_name).await.ok();
+        Ok(PairingQr {
+            instance_name: instance_name.to_string(),
+            state: status
+                .map(|item| item.state)
+                .unwrap_or_else(|| "connecting".into()),
+            code: value
+                .get("code")
+                .or_else(|| value.get("pairingCode"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            base64: value
+                .get("base64")
+                .or_else(|| value.get("qrcode").and_then(|qr| qr.get("base64")))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+        })
     }
 }
 
