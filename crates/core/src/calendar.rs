@@ -165,7 +165,7 @@ impl Store {
         .await?
         .ok_or(CoreError::NotFound)?;
         let slot = slot_from_row(&row)?;
-        if !scope.allows_tenant(slot.organization_id, slot.tenant_id) {
+        if !scope.allows_instance(slot.organization_id, slot.tenant_id, slot.instance_id) {
             return Err(CoreError::Forbidden);
         }
         Ok(slot)
@@ -186,6 +186,11 @@ impl Store {
                 AuthScope::Tenant {
                     organization_id,
                     tenant_id,
+                }
+                | AuthScope::Instance {
+                    organization_id,
+                    tenant_id,
+                    ..
                 },
                 requested,
             ) => {
@@ -236,6 +241,9 @@ impl Store {
         }
         if let Some(to) = to {
             slots.retain(|slot| slot.scheduled_at <= to);
+        }
+        if let Some(instance_id) = scope.instance_id() {
+            slots.retain(|slot| slot.instance_id == instance_id);
         }
         Ok(slots)
     }
@@ -289,6 +297,46 @@ impl Store {
              SET body = NULL, updated_at = ?
              WHERE id = ? AND tenant_id = ? AND status = 'idea'",
         )
+        .bind(Utc::now().to_rfc3339())
+        .bind(slot.id.to_string())
+        .bind(slot.tenant_id.to_string())
+        .execute(self.pool())
+        .await?;
+        self.get_calendar_slot(scope, slot_id).await
+    }
+
+    pub async fn request_calendar_edit(
+        &self,
+        scope: AuthScope,
+        slot_id: CalendarSlotId,
+        note: &str,
+    ) -> Result<CalendarSlot> {
+        if !scope.can_administer() {
+            return Err(CoreError::Forbidden);
+        }
+        let slot = self.get_calendar_slot(scope, slot_id).await?;
+        if slot.status != CalendarSlotStatus::Drafted {
+            return Err(CoreError::Conflict(
+                "only drafted calendar slots can be returned for edit".into(),
+            ));
+        }
+        let note = note.trim();
+        if note.is_empty() {
+            return Err(CoreError::Invalid("edit note is required".into()));
+        }
+        self.transition_calendar_slot(
+            slot.tenant_id,
+            slot.id,
+            CalendarSlotStatus::Drafted,
+            CalendarSlotStatus::Idea,
+        )
+        .await?;
+        sqlx::query(
+            "UPDATE content_calendar_slots
+             SET edit_note = ?, updated_at = ?
+             WHERE id = ? AND tenant_id = ?",
+        )
+        .bind(note)
         .bind(Utc::now().to_rfc3339())
         .bind(slot.id.to_string())
         .bind(slot.tenant_id.to_string())

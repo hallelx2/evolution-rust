@@ -53,10 +53,7 @@ async fn receive_evolution_webhook(
         Ok(auth) => auth,
         Err(_) => return Err(webhook_unauthorized()),
     };
-    let Some(secret) = auth.secret.as_deref() else {
-        return Err(webhook_unauthorized());
-    };
-    if !verify_webhook_auth(secret, &headers, &body) {
+    if !verify_instance_webhook(&auth, &headers, &body) {
         return Err(webhook_unauthorized());
     }
 
@@ -209,15 +206,28 @@ struct RotateSecretResponse {
     secret: String,
 }
 
+#[derive(Default, Deserialize)]
+struct RotateSecretBody {
+    grace_hours: Option<i64>,
+}
+
 async fn rotate_webhook_secret(
     State(state): State<AppState>,
     auth: AuthContext,
     Path(instance_id): Path<String>,
+    body: axum::body::Bytes,
 ) -> ApiResult<(StatusCode, Json<RotateSecretResponse>)> {
     let instance_id = parse_instance_id(&instance_id)?;
+    let grace_hours = if body.is_empty() {
+        None
+    } else {
+        serde_json::from_slice::<RotateSecretBody>(&body)
+            .map_err(|_| ApiError::bad_request("webhook rotation body must be JSON"))?
+            .grace_hours
+    };
     let (instance, secret) = state
         .store
-        .rotate_webhook_secret(auth.scope, instance_id)
+        .rotate_webhook_secret_with_grace(auth.scope, instance_id, grace_hours)
         .await?;
     state
         .store
@@ -227,7 +237,7 @@ async fn rotate_webhook_secret(
             "whatsapp_instance",
             Some(instance.id.to_string()),
             Some(instance.tenant_id),
-            json!({ "rotated": true }),
+            json!({ "rotated": true, "grace_hours": grace_hours.unwrap_or(24) }),
         )
         .await?;
     Ok((
@@ -246,12 +256,31 @@ async fn instance_qr(
 ) -> ApiResult<Json<PairingQr>> {
     let instance_id = parse_instance_id(&instance_id)?;
     let instance = state.store.get_instance(auth.scope, instance_id).await?;
-    let qr = state
+    let mut qr = state
         .engine
         .pairing_qr(&instance.engine_name)
         .await
         .map_err(ApiError::from)?;
+    if qr.base64.is_none() {
+        if let Some(code) = qr.code.as_deref() {
+            qr.base64 = pairing_qr_svg_data_url(code);
+        }
+    }
     Ok(Json(qr))
+}
+
+fn pairing_qr_svg_data_url(payload: &str) -> Option<String> {
+    let code = qrcode::QrCode::new(payload.as_bytes()).ok()?;
+    let svg = code
+        .render::<qrcode::render::svg::Color>()
+        .min_dimensions(192, 192)
+        .dark_color(qrcode::render::svg::Color("#09090b"))
+        .light_color(qrcode::render::svg::Color("#ffffff"))
+        .build();
+    Some(format!(
+        "data:image/svg+xml;utf8,{}",
+        svg.replace('#', "%23").replace('\n', "")
+    ))
 }
 
 async fn dispatch_to_subscribers(state: &AppState, message: &InboundMessage) -> ApiResult<()> {
@@ -328,6 +357,28 @@ fn normalized_event(message: &InboundMessage) -> Value {
         "text": message.text,
         "timestamp": message.message_timestamp,
     })
+}
+
+fn verify_instance_webhook(
+    auth: &evolution_core::WebhookInstanceAuth,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> bool {
+    let now = chrono::Utc::now();
+    if let Some(secret) = auth.secret.as_deref() {
+        if verify_webhook_auth(secret, headers, body) {
+            return true;
+        }
+    }
+    if let (Some(previous), Some(expires_at)) = (
+        auth.previous_secret.as_deref(),
+        auth.previous_secret_expires_at,
+    ) {
+        if now < expires_at && verify_webhook_auth(previous, headers, body) {
+            return true;
+        }
+    }
+    false
 }
 
 fn verify_webhook_auth(secret: &str, headers: &HeaderMap, body: &[u8]) -> bool {

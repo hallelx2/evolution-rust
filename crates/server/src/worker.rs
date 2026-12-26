@@ -4,9 +4,9 @@ use std::time::Duration;
 
 use chrono::{Duration as ChronoDuration, Utc};
 use evolution_core::{
-    evaluate_pre_send, in_quiet_hours, next_burst_rest, render_spintax, BurstRestConfig,
-    CalendarSlotStatus, CampaignStatus, OutboundJob, PaceDecision, PatternMatchConfig,
-    PatternVerdict, RateLimitDefaults, RecentSend, SendTextRequest,
+    evaluate_pre_send, next_burst_rest, render_spintax, BurstRestConfig, CalendarSlotStatus,
+    CampaignStatus, OutboundJob, PaceDecision, PatternMatchConfig, PatternVerdict,
+    RateLimitDefaults, RecentSend, SendTextRequest,
 };
 use rand::Rng;
 use tracing::{info, warn};
@@ -162,7 +162,12 @@ async fn process_one_job(
     if limit.paused || limit.circuit_open {
         return Ok(JobOutcome::Deferred);
     }
-    if in_quiet_hours(now, limit.quiet_hours_start, limit.quiet_hours_end) {
+    if evolution_core::in_quiet_hours_tz(
+        now,
+        limit.quiet_hours_start,
+        limit.quiet_hours_end,
+        &limit.timezone,
+    ) {
         return Ok(JobOutcome::Deferred);
     }
     if state

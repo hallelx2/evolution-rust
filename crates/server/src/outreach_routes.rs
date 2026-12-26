@@ -73,7 +73,9 @@ pub fn api_router() -> Router<AppState> {
         )
         .route(
             "/api/instances/{instance_id}/rate-limits",
-            get(get_rate_limit_route).post(configure_rate_limit_route),
+            get(get_rate_limit_route)
+                .post(configure_rate_limit_route)
+                .patch(crate::fleet::patch_rate_limits),
         )
 }
 

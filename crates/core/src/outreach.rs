@@ -181,6 +181,7 @@ pub struct InstanceRateLimit {
     pub quiet_hours_end: Option<i64>,
     pub jitter_ms_min: i64,
     pub jitter_ms_max: i64,
+    pub timezone: String,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -248,18 +249,133 @@ pub fn warmup_daily_cap(started_at: DateTime<Utc>, now: DateTime<Utc>, daily_cap
 }
 
 pub fn in_quiet_hours(now: DateTime<Utc>, start: Option<i64>, end: Option<i64>) -> bool {
+    in_quiet_hours_tz(now, start, end, "UTC")
+}
+
+pub fn in_quiet_hours_tz(
+    now: DateTime<Utc>,
+    start: Option<i64>,
+    end: Option<i64>,
+    timezone: &str,
+) -> bool {
     let (Some(start), Some(end)) = (start, end) else {
         return false;
     };
     if !(0..=23).contains(&start) || !(0..=23).contains(&end) || start == end {
         return false;
     }
-    let hour = i64::from(now.hour());
+    let hour = local_hour(now, timezone);
     if start < end {
         hour >= start && hour < end
     } else {
         hour >= start || hour < end
     }
+}
+
+/// Resolve a timezone label to a UTC offset in minutes.
+/// Accepts `UTC`, `UTC+1`, `UTC-05:30`, and common IANA names such as `Africa/Lagos`.
+pub fn timezone_offset_minutes(timezone: &str, now: DateTime<Utc>) -> i32 {
+    let raw = timezone.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("utc") || raw.eq_ignore_ascii_case("gmt") {
+        return 0;
+    }
+    if let Some(offset) = parse_utc_offset(raw) {
+        return offset;
+    }
+    named_timezone_offset_minutes(raw, now).unwrap_or(0)
+}
+
+pub fn local_hour(now: DateTime<Utc>, timezone: &str) -> i64 {
+    let shifted = now + Duration::minutes(i64::from(timezone_offset_minutes(timezone, now)));
+    i64::from(shifted.hour())
+}
+
+fn parse_utc_offset(raw: &str) -> Option<i32> {
+    let upper = raw.to_ascii_uppercase();
+    let rest = upper
+        .strip_prefix("UTC")
+        .or_else(|| upper.strip_prefix("GMT"))?;
+    if rest.is_empty() {
+        return Some(0);
+    }
+    let (sign, body) = if let Some(body) = rest.strip_prefix('+') {
+        (1, body)
+    } else {
+        let body = rest.strip_prefix('-')?;
+        (-1, body)
+    };
+    parse_offset_body(body).map(|mins| mins * sign)
+}
+
+fn parse_offset_body(raw: &str) -> Option<i32> {
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some((hours, minutes)) = raw.split_once(':') {
+        let hours: i32 = hours.parse().ok()?;
+        let minutes: i32 = minutes.parse().ok()?;
+        if !(0..=14).contains(&hours) || !(0..60).contains(&minutes) {
+            return None;
+        }
+        Some(hours * 60 + minutes)
+    } else {
+        let hours: i32 = raw.parse().ok()?;
+        if !(0..=14).contains(&hours) {
+            return None;
+        }
+        Some(hours * 60)
+    }
+}
+
+fn named_timezone_offset_minutes(name: &str, now: DateTime<Utc>) -> Option<i32> {
+    let month = now.month();
+    match name {
+        "Africa/Lagos" | "Africa/Bangui" | "Africa/Kinshasa" | "WAT" => Some(60),
+        "Africa/Accra" | "Africa/Abidjan" | "Africa/Dakar" => Some(0),
+        "Africa/Nairobi" | "Africa/Addis_Ababa" | "EAT" => Some(180),
+        "Africa/Johannesburg" | "Africa/Harare" | "CAT" => Some(120),
+        "Europe/London" | "Europe/Dublin" => Some(if (3..=10).contains(&month) { 60 } else { 0 }),
+        "Europe/Paris" | "Europe/Berlin" | "CET" => {
+            Some(if (3..=10).contains(&month) { 120 } else { 60 })
+        }
+        "America/New_York" | "EST" => Some(if (3..=10).contains(&month) {
+            -240
+        } else {
+            -300
+        }),
+        "America/Chicago" => Some(if (3..=10).contains(&month) {
+            -300
+        } else {
+            -360
+        }),
+        "America/Los_Angeles" | "PST" => Some(if (3..=10).contains(&month) {
+            -420
+        } else {
+            -480
+        }),
+        "Asia/Dubai" => Some(240),
+        "Asia/Kolkata" | "Asia/Calcutta" => Some(330),
+        _ => None,
+    }
+}
+
+pub fn normalize_timezone(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok("UTC".into());
+    }
+    if trimmed.eq_ignore_ascii_case("utc") || trimmed.eq_ignore_ascii_case("gmt") {
+        return Ok("UTC".into());
+    }
+    if parse_utc_offset(trimmed).is_some() {
+        return Ok(trimmed.to_ascii_uppercase().replace("GMT", "UTC"));
+    }
+    if named_timezone_offset_minutes(trimmed, Utc::now()).is_some() {
+        return Ok(trimmed.to_string());
+    }
+    Err(CoreError::Invalid(format!(
+        "unsupported timezone {trimmed}; use UTC, UTC+1, or an IANA name such as Africa/Lagos"
+    )))
 }
 
 pub fn utc_date_key(now: DateTime<Utc>) -> String {
@@ -276,6 +392,9 @@ impl Store {
     ) -> Result<Campaign> {
         if name.trim().is_empty() {
             return Err(CoreError::Invalid("campaign name is required".into()));
+        }
+        if !scope.can_administer() {
+            return Err(CoreError::Forbidden);
         }
         let tenant = self.get_tenant(scope, tenant_id).await?;
         let instance = self.get_instance(scope, instance_id).await?;
@@ -331,7 +450,11 @@ impl Store {
         .await?
         .ok_or(CoreError::NotFound)?;
         let campaign = campaign_from_row(&row)?;
-        if !scope.allows_tenant(campaign.organization_id, campaign.tenant_id) {
+        if !scope.allows_instance(
+            campaign.organization_id,
+            campaign.tenant_id,
+            campaign.instance_id,
+        ) {
             return Err(CoreError::Forbidden);
         }
         Ok(campaign)
@@ -350,6 +473,11 @@ impl Store {
                 AuthScope::Tenant {
                     organization_id,
                     tenant_id,
+                }
+                | AuthScope::Instance {
+                    organization_id,
+                    tenant_id,
+                    ..
                 },
                 requested,
             ) => {
@@ -392,7 +520,12 @@ impl Store {
                 .await?
             }
         };
-        rows.iter().map(campaign_from_row).collect()
+        let mut campaigns: Vec<Campaign> =
+            rows.iter().map(campaign_from_row).collect::<Result<_>>()?;
+        if let Some(instance_id) = scope.instance_id() {
+            campaigns.retain(|campaign| campaign.instance_id == instance_id);
+        }
+        Ok(campaigns)
     }
 
     pub async fn add_recipients(
@@ -603,6 +736,39 @@ impl Store {
                 "campaign submission changed concurrently".into(),
             ));
         }
+        self.get_campaign(scope, campaign_id).await
+    }
+
+    pub async fn request_campaign_edit(
+        &self,
+        scope: AuthScope,
+        campaign_id: CampaignId,
+        note: &str,
+    ) -> Result<Campaign> {
+        if !scope.can_administer() {
+            return Err(CoreError::Forbidden);
+        }
+        let campaign = self.get_campaign(scope, campaign_id).await?;
+        if campaign.status != CampaignStatus::Draft || !campaign.submitted_for_approval {
+            return Err(CoreError::Conflict(
+                "only submitted draft campaigns can be returned for edit".into(),
+            ));
+        }
+        let note = note.trim();
+        if note.is_empty() {
+            return Err(CoreError::Invalid("edit note is required".into()));
+        }
+        sqlx::query(
+            "UPDATE campaigns
+             SET submitted_for_approval = 0, edit_note = ?, updated_at = ?
+             WHERE id = ? AND tenant_id = ? AND status = 'draft'",
+        )
+        .bind(note)
+        .bind(Utc::now().to_rfc3339())
+        .bind(campaign.id.to_string())
+        .bind(campaign.tenant_id.to_string())
+        .execute(self.pool())
+        .await?;
         self.get_campaign(scope, campaign_id).await
     }
 
@@ -1062,7 +1228,7 @@ impl Store {
                     warmup_started_at, circuit_open, circuit_reason, consecutive_errors,
                     unreplied_outbound, paused, pause_reason, min_recipient_cooldown_secs,
                     max_unreplied_outbound, quiet_hours_start, quiet_hours_end, jitter_ms_min,
-                    jitter_ms_max, updated_at
+                    jitter_ms_max, timezone, updated_at
              FROM instance_rate_limits WHERE instance_id = ?",
         )
         .bind(instance_id.to_string())
@@ -1233,6 +1399,93 @@ impl Store {
         .execute(self.pool())
         .await?;
         self.get_instance_rate_limit(instance_id).await
+    }
+
+    pub async fn resume_instance_sending(
+        &self,
+        instance_id: InstanceId,
+    ) -> Result<InstanceRateLimit> {
+        let current = self.get_instance_rate_limit(instance_id).await?;
+        if current.circuit_open {
+            return Err(CoreError::Conflict(
+                "circuit breaker is open; reset the breaker before resuming".into(),
+            ));
+        }
+        sqlx::query(
+            "UPDATE instance_rate_limits
+             SET paused = 0, pause_reason = NULL, updated_at = ?
+             WHERE instance_id = ?",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(instance_id.to_string())
+        .execute(self.pool())
+        .await?;
+        self.get_instance_rate_limit(instance_id).await
+    }
+
+    pub async fn reset_instance_breaker(
+        &self,
+        instance_id: InstanceId,
+    ) -> Result<InstanceRateLimit> {
+        sqlx::query(
+            "UPDATE instance_rate_limits
+             SET circuit_open = 0, circuit_reason = NULL, consecutive_errors = 0,
+                 paused = 0, pause_reason = NULL, updated_at = ?
+             WHERE instance_id = ?",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(instance_id.to_string())
+        .execute(self.pool())
+        .await?;
+        self.get_instance_rate_limit(instance_id).await
+    }
+
+    pub async fn patch_instance_rate_limits(
+        &self,
+        instance_id: InstanceId,
+        daily_cap: Option<i64>,
+        quiet_hours_start: Option<i64>,
+        quiet_hours_end: Option<i64>,
+        timezone: Option<&str>,
+    ) -> Result<InstanceRateLimit> {
+        let current = self.get_instance_rate_limit(instance_id).await?;
+        let daily_cap = daily_cap.unwrap_or(current.daily_cap);
+        if daily_cap <= 0 {
+            return Err(CoreError::Invalid("daily_cap must be positive".into()));
+        }
+        let timezone = match timezone {
+            Some(raw) => normalize_timezone(raw)?,
+            None => current.timezone.clone(),
+        };
+        sqlx::query(
+            "UPDATE instance_rate_limits
+             SET daily_cap = ?, quiet_hours_start = ?, quiet_hours_end = ?, timezone = ?, updated_at = ?
+             WHERE instance_id = ?",
+        )
+        .bind(daily_cap)
+        .bind(quiet_hours_start.or(current.quiet_hours_start))
+        .bind(quiet_hours_end.or(current.quiet_hours_end))
+        .bind(&timezone)
+        .bind(Utc::now().to_rfc3339())
+        .bind(instance_id.to_string())
+        .execute(self.pool())
+        .await?;
+        self.get_instance_rate_limit(instance_id).await
+    }
+
+    pub async fn heartbeat_hours(
+        &self,
+        instance_id: InstanceId,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<i64>> {
+        let since = now - Duration::hours(24);
+        let sends = self.list_recent_sends(instance_id, since).await?;
+        let mut buckets = vec![0i64; 24];
+        for send in sends {
+            let hours_ago = (now - send.sent_at).num_hours().clamp(0, 23) as usize;
+            buckets[23 - hours_ago] += 1;
+        }
+        Ok(buckets)
     }
 
     pub async fn record_inbound_reply(&self, instance_id: InstanceId) -> Result<InstanceRateLimit> {
@@ -1445,6 +1698,9 @@ fn rate_limit_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<InstanceRateLimi
         quiet_hours_end: row.try_get("quiet_hours_end")?,
         jitter_ms_min: row.try_get("jitter_ms_min")?,
         jitter_ms_max: row.try_get("jitter_ms_max")?,
+        timezone: row
+            .try_get::<String, _>("timezone")
+            .unwrap_or_else(|_| "UTC".into()),
         updated_at: parse_time(row.try_get::<String, _>("updated_at")?)?,
     })
 }
