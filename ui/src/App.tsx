@@ -415,8 +415,7 @@ function FleetView({
   const [overview, setOverview] = useState<FleetOverview | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pair, setPair] = useState(false);
-  const [qr, setQr] = useState<PairingQr | null>(null);
-  const [qrName, setQrName] = useState("");
+  const [pairing, setPairing] = useState<{ id: string; name: string } | null>(null);
 
   async function reload() {
     try {
@@ -435,11 +434,6 @@ function FleetView({
     (row) => !tenantScope || row.instance.tenant_id === tenantScope,
   );
   const tenantName = Object.fromEntries(tenants.map((tenant) => [tenant.id, tenant.name]));
-
-  async function openQr(id: string, name: string) {
-    setQrName(name);
-    setQr(await api.instanceQr(id));
-  }
 
   if (!overview && !error) return <Skeleton />;
 
@@ -528,7 +522,7 @@ function FleetView({
                   </td>
                   <td className="px-3 py-2">
                     <div className="flex flex-wrap gap-1">
-                      <Tiny onClick={() => openQr(row.instance.id, row.instance.name)}>QR</Tiny>
+                      <Tiny onClick={() => setPairing({ id: row.instance.id, name: row.instance.name })}>QR</Tiny>
                       {row.paused ? (
                         <Tiny onClick={() => api.resumeInstance(row.instance.id).then(reload)}>
                           Resume
@@ -556,26 +550,137 @@ function FleetView({
           onCreated={async (instance) => {
             setPair(false);
             await reload();
-            await openQr(instance.id, instance.name);
+            setPairing({ id: instance.id, name: instance.name });
           }}
         />
       ) : null}
-      {qr ? (
-        <Modal title={`Pair ${qrName}`} onClose={() => setQr(null)}>
+      {pairing ? (
+        <PairingDialog
+          id={pairing.id}
+          name={pairing.name}
+          onClose={() => {
+            setPairing(null);
+            void reload();
+          }}
+        />
+      ) : null}
+    </section>
+  );
+}
+
+function PairingDialog({
+  id,
+  name,
+  onClose,
+}: {
+  id: string;
+  name: string;
+  onClose: () => void;
+}) {
+  const [qr, setQr] = useState<PairingQr | null>(null);
+  const [phone, setPhone] = useState("");
+  const [code, setCode] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  // WhatsApp replaces the QR code within a minute, so keep asking.
+  useEffect(() => {
+    let open = true;
+    let timer = 0;
+    async function poll() {
+      try {
+        const next = await api.instanceQr(id);
+        if (!open) return;
+        setQr(next);
+        setError(null);
+        if (next.state === "open") return;
+      } catch (err) {
+        if (!open) return;
+        setError(err instanceof Error ? err.message : "Could not get a QR code");
+      }
+      timer = window.setTimeout(() => void poll(), 4000);
+    }
+    void poll();
+    return () => {
+      open = false;
+      window.clearTimeout(timer);
+    };
+  }, [id]);
+
+  async function requestCode() {
+    setBusy(true);
+    try {
+      setCode((await api.pairingCode(id, phone)).code);
+      setError(null);
+    } catch (err) {
+      setCode(null);
+      setError(err instanceof Error ? err.message : "Could not get a pairing code");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const linked = qr?.state === "open";
+  return (
+    <Modal title={`Pair ${name}`} onClose={onClose}>
+      {linked ? (
+        <p className="text-sm">This number is linked.</p>
+      ) : (
+        <>
           <p className="text-sm text-[var(--text-2)]">
-            Scan from WhatsApp, Linked devices. Engine state: {qr.state}
+            On your phone, open WhatsApp, then Linked devices, and scan this code.
           </p>
-          {qr.base64 ? (
+          {qr?.base64 ? (
             <img
               alt="Pairing QR"
               className="mx-auto mt-4 h-48 w-48 bg-white p-2"
               src={qr.base64.startsWith("data:") ? qr.base64 : `data:image/png;base64,${qr.base64}`}
             />
-          ) : null}
-          <p className="mono mt-4 text-center text-sm">{qr.code ?? "QR unavailable"}</p>
-        </Modal>
+          ) : (
+            <p className="mt-4 text-center text-sm text-[var(--text-3)]">
+              {qr ? "No QR code yet" : "Asking WhatsApp for a code"}
+            </p>
+          )}
+          <form
+            className="mt-4 border-t border-[var(--line)] pt-4"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void requestCode();
+            }}
+          >
+            <label className="text-sm text-[var(--text-2)]" htmlFor="pair-phone">
+              Or link with the phone number
+            </label>
+            <div className="mt-2 flex gap-2">
+              <input
+                id="pair-phone"
+                className="input min-w-0 flex-1 border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-sm"
+                type="tel"
+                placeholder="+234 801 234 5678"
+                value={phone}
+                onChange={(event) => setPhone(event.target.value)}
+              />
+              <button className="btn px-3 py-1.5 text-sm" disabled={busy || !phone.trim()}>
+                Get code
+              </button>
+            </div>
+            {code ? (
+              <p className="mt-3 text-center">
+                <span className="mono text-lg">{code}</span>
+                <span className="block text-xs text-[var(--text-3)]">
+                  Type it on your phone within three minutes.
+                </span>
+              </p>
+            ) : null}
+          </form>
+        </>
+      )}
+      {error ? (
+        <div className="mt-3">
+          <ErrorState message={error} />
+        </div>
       ) : null}
-    </section>
+    </Modal>
   );
 }
 

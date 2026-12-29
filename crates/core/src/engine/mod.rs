@@ -10,7 +10,8 @@ use async_trait::async_trait;
 pub use evolution::EvolutionAdapter;
 pub use mock::MockEngine;
 pub use types::{
-    Chat, EngineError, InstanceStatus, Message, PairingQr, SendTextRequest, SentMessage,
+    Chat, EngineError, InboundEvent, InboundSink, InstanceStatus, Message, PairingCode, PairingQr,
+    SendTextRequest, SentMessage, SinkError,
 };
 pub use whatsapp_rust::{NativeTransport, SimulatedTransport, WhatsappRustEngine};
 
@@ -39,6 +40,15 @@ pub trait WhatsAppEngine: Send + Sync {
             code: None,
             base64: None,
         })
+    }
+    /// A code for linking by phone number (digits with country code), for
+    /// people who cannot scan a QR code.
+    async fn pairing_code(
+        &self,
+        _instance_name: &str,
+        _phone: &str,
+    ) -> Result<PairingCode, EngineError> {
+        Err(EngineError::Unsupported("pairing by phone number"))
     }
 }
 

@@ -68,6 +68,11 @@ export type PairingQr = {
   code: string | null;
   base64: string | null;
 };
+export type PairingCode = {
+  instance_name: string;
+  code: string;
+  expires_in_secs: number;
+};
 export type RateLimit = {
   instance_id: string;
   daily_cap: number;
@@ -245,6 +250,11 @@ export const api = {
   fleetStatus: () => request<Record<string, InstanceStatus>>("/api/fleet/status"),
   fleetOverview: () => request<FleetOverview>("/api/fleet/overview"),
   instanceQr: (id: string) => request<PairingQr>(`/api/instances/${id}/qr`),
+  pairingCode: (id: string, phone: string) =>
+    request<PairingCode>(`/api/instances/${id}/pairing-code`, {
+      method: "POST",
+      body: JSON.stringify({ phone }),
+    }),
   pauseInstance: (id: string) =>
     request<RateLimit>(`/api/instances/${id}/pause`, { method: "POST" }),
   resumeInstance: (id: string) =>

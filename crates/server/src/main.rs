@@ -22,6 +22,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let selection = engine_from_env().await.map_err(|err| err.to_string())?;
     let mut state = AppState::from_selection(store.clone(), selection);
+    state.connect_native_inbound();
     if let Some(mock) = &state.mock_engine {
         for instance in store.list_instances_unscoped().await? {
             mock.seed_instance(&instance.engine_name, "open").await;
