@@ -215,6 +215,17 @@ pub(crate) async fn apply_inbound(
         });
     }
 
+    if !incoming.from_me {
+        sqlx::query(
+            "UPDATE instance_rate_limits SET unreplied_outbound = 0, updated_at = ?
+             WHERE instance_id = ? AND unreplied_outbound > 0",
+        )
+        .bind(created_at.to_rfc3339())
+        .bind(incoming.instance.id.to_string())
+        .execute(&mut *conn)
+        .await?;
+    }
+
     Ok(InsertInboundResult {
         message: InboundMessage {
             id,

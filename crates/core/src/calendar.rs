@@ -559,12 +559,23 @@ mod tests {
             .draft_calendar_item(scope, slots[0].id, "hello")
             .await
             .unwrap();
-        assert!(store.list_claimable_jobs(10).await.unwrap().is_empty());
+        assert!(store
+            .list_claimable_jobs(10, Utc::now())
+            .await
+            .unwrap()
+            .is_empty());
         store
             .approve_calendar_slot(scope, slots[0].id)
             .await
             .unwrap();
-        assert_eq!(store.list_claimable_jobs(10).await.unwrap().len(), 1);
+        assert_eq!(
+            store
+                .list_claimable_jobs(10, Utc::now())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]

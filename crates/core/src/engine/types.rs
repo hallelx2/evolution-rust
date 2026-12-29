@@ -48,6 +48,9 @@ pub struct SentMessage {
 pub enum EngineError {
     #[error("engine request failed: {0}")]
     Http(String),
+    /// The request may have reached WhatsApp. Never retry it automatically.
+    #[error("engine did not confirm the request: {0}")]
+    Unconfirmed(String),
     #[error("engine returned status {status}: {body}")]
     Status { status: u16, body: String },
     #[error("engine response could not be parsed: {0}")]

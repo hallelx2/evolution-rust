@@ -740,3 +740,311 @@ async fn calendar_approved_slot_is_sent_and_resume_is_allowed() {
     assert_eq!(status, StatusCode::OK, "{resumed}");
     assert_eq!(resumed["status"], "sending");
 }
+
+// Send-worker regressions: #16, #17 and the scheduling/queue faults beside them.
+
+/// Delegates to the mock, but never answers a send for `hung`.
+struct HungEngine {
+    inner: MockEngine,
+    hung: &'static str,
+}
+
+#[async_trait::async_trait]
+impl evolution_core::WhatsAppEngine for HungEngine {
+    async fn instance_status(
+        &self,
+        name: &str,
+    ) -> Result<evolution_core::InstanceStatus, evolution_core::EngineError> {
+        self.inner.instance_status(name).await
+    }
+    async fn list_chats(
+        &self,
+        name: &str,
+    ) -> Result<Vec<evolution_core::Chat>, evolution_core::EngineError> {
+        self.inner.list_chats(name).await
+    }
+    async fn get_messages(
+        &self,
+        name: &str,
+        chat: &str,
+    ) -> Result<Vec<evolution_core::Message>, evolution_core::EngineError> {
+        self.inner.get_messages(name, chat).await
+    }
+    async fn send_text(
+        &self,
+        name: &str,
+        request: evolution_core::SendTextRequest,
+    ) -> Result<evolution_core::SentMessage, evolution_core::EngineError> {
+        if name == self.hung {
+            std::future::pending::<()>().await;
+        }
+        self.inner.send_text(name, request).await
+    }
+}
+
+async fn wait_for_sends(mock: &MockEngine, line: &str, want: usize, millis: u64) -> usize {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(millis);
+    loop {
+        let sent = mock.outbound_messages(line).await.len();
+        if sent >= want || std::time::Instant::now() >= deadline {
+            return sent;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// The daily cap is taken right before the typing delay, after every earlier
+/// pause check, so from here only the last gate can stop the message.
+async fn wait_until_typing(h: &Harness) {
+    for _ in 0..200 {
+        let limit = h
+            .store
+            .get_instance_rate_limit(h.instance.id)
+            .await
+            .unwrap();
+        if limit.sent_count == 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the typing delay never started");
+}
+
+/// Long enough for a typing delay of about two seconds.
+const SLOW_BODY: &str = "a message long enough to need a human typing delay ok";
+
+#[tokio::test]
+async fn pause_during_typing_delay_stops_the_send() {
+    let h = harness_file().await;
+    relax_limits(&h, &h.instance).await;
+    let id = launch_campaign(&h, &h.instance.id.to_string(), &["111"], SLOW_BODY).await;
+    let state = h.state.clone();
+    let tick = tokio::spawn(async move {
+        let config = WorkerConfig {
+            apply_jitter: true,
+            ..WorkerConfig::for_tests()
+        };
+        process_due_jobs(&state, &config).await.unwrap()
+    });
+    wait_until_typing(&h).await;
+    h.store
+        .pause_instance_sending(h.instance.id, "kill-switch")
+        .await
+        .unwrap();
+    tick.await.unwrap();
+    assert!(h.mock.outbound_messages("line-a").await.is_empty());
+    let limit = h
+        .store
+        .get_instance_rate_limit(h.instance.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        limit.sent_count, 0,
+        "an unsent message must not use the cap"
+    );
+    let jobs = h
+        .store
+        .list_jobs_for_campaign(h.tenant_id, id.parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(jobs[0].status.as_str(), "pending");
+}
+
+#[tokio::test]
+async fn opt_out_during_typing_delay_stops_the_send() {
+    let h = harness_file().await;
+    relax_limits(&h, &h.instance).await;
+    launch_campaign(&h, &h.instance.id.to_string(), &["111"], SLOW_BODY).await;
+    let state = h.state.clone();
+    let tick = tokio::spawn(async move {
+        let config = WorkerConfig {
+            apply_jitter: true,
+            ..WorkerConfig::for_tests()
+        };
+        process_due_jobs(&state, &config).await.unwrap()
+    });
+    wait_until_typing(&h).await;
+    let (status, _) = request(
+        &h.app,
+        "POST",
+        &format!("/api/tenants/{}/recipient-suppressions", h.tenant_id),
+        Some(&h.tenant_token),
+        Some(json!({ "recipient": "111" })),
+    )
+    .await;
+    assert!(status.is_success());
+    tick.await.unwrap();
+    assert!(h.mock.outbound_messages("line-a").await.is_empty());
+}
+
+#[tokio::test]
+async fn hung_number_does_not_hold_up_another() {
+    let mut h = harness_file().await;
+    relax_limits(&h, &h.instance).await;
+    relax_limits(&h, &h.instance_b).await;
+    h.state.engine = std::sync::Arc::new(HungEngine {
+        inner: h.mock.clone(),
+        hung: "line-a",
+    });
+    launch_campaign(&h, &h.instance.id.to_string(), &["111"], "one").await;
+    launch_campaign(&h, &h.instance_b.id.to_string(), &["222", "333"], "two").await;
+    evolution_server::worker::spawn_worker(h.state.clone(), WorkerConfig::for_tests());
+    assert_eq!(wait_for_sends(&h.mock, "line-b", 2, 3_000).await, 2);
+}
+
+#[tokio::test]
+async fn resting_number_does_not_hold_up_another() {
+    let h = harness_file().await;
+    relax_limits(&h, &h.instance).await;
+    relax_limits(&h, &h.instance_b).await;
+    let many = ["1", "2", "3", "4", "5", "6", "7"];
+    launch_campaign(&h, &h.instance.id.to_string(), &many, "hi").await;
+    launch_campaign(&h, &h.instance_b.id.to_string(), &["222"], "yo").await;
+    let config = WorkerConfig {
+        apply_jitter: true,
+        ..WorkerConfig::for_tests()
+    };
+    evolution_server::worker::spawn_worker(h.state.clone(), config);
+    assert_eq!(wait_for_sends(&h.mock, "line-b", 1, 3_000).await, 1);
+    // Bursts are 2-5 messages, then a rest of at least eight seconds.
+    let sent = wait_for_sends(&h.mock, "line-a", 6, 4_000).await;
+    assert!((2..=5).contains(&sent), "rest was not honoured: {sent}");
+}
+
+#[tokio::test]
+async fn waiting_jobs_do_not_starve_other_numbers_or_recipients() {
+    let h = harness_file().await;
+    relax_limits(&h, &h.instance).await;
+    relax_limits(&h, &h.instance_b).await;
+    let blocked: Vec<String> = (0..60).map(|n| format!("9{n:03}")).collect();
+    let mut recipients: Vec<&str> = blocked.iter().map(String::as_str).collect();
+    recipients.push("111");
+    launch_campaign(&h, &h.instance.id.to_string(), &recipients, "one").await;
+    launch_campaign(&h, &h.instance_b.id.to_string(), &["222"], "two").await;
+    h.store
+        .configure_instance_rate_limit(
+            h.instance.id,
+            &RateLimitDefaults {
+                daily_cap: 200,
+                min_recipient_cooldown_secs: 86_400,
+                max_unreplied_outbound: 50,
+                quiet_hours_start: None,
+                quiet_hours_end: None,
+                jitter_ms_min: 0,
+                jitter_ms_max: 0,
+            },
+            Some(Utc::now() - Duration::days(20)),
+        )
+        .await
+        .unwrap();
+    for recipient in &blocked {
+        h.store
+            .record_recipient_outbound(h.tenant_id, recipient, Utc::now())
+            .await
+            .unwrap();
+    }
+    let config = WorkerConfig {
+        batch_size: 25,
+        ..WorkerConfig::for_tests()
+    };
+    process_due_jobs(&h.state, &config).await.unwrap();
+    assert_eq!(h.mock.outbound_messages("line-a").await.len(), 1);
+    assert_eq!(h.mock.outbound_messages("line-b").await.len(), 1);
+}
+
+#[tokio::test]
+async fn unconfirmed_send_is_not_repeated() {
+    let mut h = harness_file().await;
+    relax_limits(&h, &h.instance).await;
+    h.state.engine = std::sync::Arc::new(HungEngine {
+        inner: h.mock.clone(),
+        hung: "line-a",
+    });
+    let id = launch_campaign(&h, &h.instance.id.to_string(), &["111"], "one").await;
+    let config = WorkerConfig {
+        engine_timeout: std::time::Duration::from_millis(100),
+        ..WorkerConfig::for_tests()
+    };
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        process_due_jobs(&h.state, &config),
+    )
+    .await
+    .expect("a hung engine must not hang the worker")
+    .unwrap();
+    let scope = AuthScope::Tenant {
+        organization_id: h.instance.organization_id,
+        tenant_id: h.tenant_id,
+    };
+    let jobs = h
+        .store
+        .list_jobs_for_campaign(h.tenant_id, id.parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(jobs[0].status.as_str(), "failed");
+    assert_eq!(
+        h.store
+            .get_campaign(scope, id.parse().unwrap())
+            .await
+            .unwrap()
+            .status,
+        CampaignStatus::Completed
+    );
+}
+
+#[tokio::test]
+async fn campaign_waits_for_its_schedule_and_step_delays() {
+    let h = harness_file().await;
+    relax_limits(&h, &h.instance).await;
+    let token = Some(h.tenant_token.as_str());
+    let (_, campaign) = request(
+        &h.app,
+        "POST",
+        "/api/campaigns",
+        token,
+        Some(json!({ "instance_id": h.instance.id.to_string(), "name": "Later" })),
+    )
+    .await;
+    let id = campaign["id"].as_str().unwrap().to_string();
+    let start = Utc::now() + Duration::hours(24);
+    for (path, body) in [
+        ("recipients", json!({ "recipients": ["111"] })),
+        (
+            "sequence",
+            json!({ "steps": [{ "body": "first" }, { "body": "second", "delay_secs": 3600 }] }),
+        ),
+        ("submit", json!({})),
+        ("approve", json!({})),
+        ("schedule", json!({ "scheduled_at": start.to_rfc3339() })),
+    ] {
+        let (status, body) = request(
+            &h.app,
+            "POST",
+            &format!("/api/campaigns/{id}/{path}"),
+            token,
+            Some(body),
+        )
+        .await;
+        assert!(status.is_success(), "{path}: {body}");
+    }
+    let at = |now| WorkerConfig {
+        now: Some(now),
+        ..WorkerConfig::for_tests()
+    };
+    let sent = || async { h.mock.outbound_messages("line-a").await.len() };
+    process_due_jobs(&h.state, &at(Utc::now())).await.unwrap();
+    assert_eq!(sent().await, 0, "sent before the scheduled time");
+    // The first step goes out two hours late; the second counts from there.
+    let first = start + Duration::hours(2);
+    process_due_jobs(&h.state, &at(first)).await.unwrap();
+    assert_eq!(sent().await, 1);
+    process_due_jobs(&h.state, &at(first + Duration::minutes(59)))
+        .await
+        .unwrap();
+    assert_eq!(sent().await, 1, "step two ignored its delay");
+    process_due_jobs(&h.state, &at(first + Duration::minutes(61)))
+        .await
+        .unwrap();
+    assert_eq!(sent().await, 2);
+}

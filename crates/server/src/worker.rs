@@ -1,13 +1,17 @@
 //! Paced outbound worker with idempotent claims and per-instance anti-ban guards.
 
+use std::collections::HashSet;
+use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{Duration as ChronoDuration, Utc};
 use evolution_core::{
     evaluate_pre_send, next_burst_rest, render_spintax, BurstRestConfig, CalendarSlotStatus,
-    CampaignStatus, OutboundJob, PaceDecision, PatternMatchConfig, PatternVerdict,
-    RateLimitDefaults, RecentSend, SendTextRequest,
+    CampaignStatus, EngineError, InstanceId, OutboundJob, PaceDecision, PatternMatchConfig,
+    PatternVerdict, RateLimitDefaults, RecentSend, SendTextRequest,
 };
+use parking_lot::Mutex;
 use rand::Rng;
 use tracing::{info, warn};
 
@@ -17,7 +21,10 @@ use crate::AppState;
 pub struct WorkerConfig {
     pub worker_id: String,
     pub poll_interval: Duration,
+    /// Jobs taken per number in one pass.
     pub batch_size: i64,
+    /// Upper bound on any single engine call.
+    pub engine_timeout: Duration,
     pub error_spike_threshold: i64,
     pub apply_jitter: bool,
     pub enforce_pattern_matchers: bool,
@@ -30,6 +37,7 @@ impl Default for WorkerConfig {
             worker_id: format!("worker-{}", uuid::Uuid::new_v4()),
             poll_interval: Duration::from_millis(500),
             batch_size: 25,
+            engine_timeout: Duration::from_secs(30),
             error_spike_threshold: 3,
             apply_jitter: true,
             enforce_pattern_matchers: true,
@@ -44,6 +52,7 @@ impl WorkerConfig {
             worker_id: "test-worker".into(),
             poll_interval: Duration::from_millis(10),
             batch_size: 50,
+            engine_timeout: Duration::from_secs(30),
             error_spike_threshold: 3,
             apply_jitter: false,
             enforce_pattern_matchers: false,
@@ -71,49 +80,109 @@ pub struct WorkerTick {
     pub failed: usize,
 }
 
+/// Each number sends in its own lane, so one that is slow, resting or hung
+/// never holds up the others.
 pub fn spawn_worker(state: AppState, config: WorkerConfig) {
     tokio::spawn(async move {
         if let Err(err) = state.store.fail_inflight_sending_jobs().await {
             warn!("failed to quarantine in-flight jobs after restart: {err}");
         }
+        let busy: Arc<Mutex<HashSet<InstanceId>>> = Arc::default();
         loop {
-            if let Err(err) = process_due_jobs(&state, &config).await {
-                warn!("outbound worker tick failed: {err}");
+            match due_lanes(&state, &config).await {
+                Ok(lanes) => {
+                    for (instance_id, jobs) in lanes {
+                        if !busy.lock().insert(instance_id) {
+                            continue;
+                        }
+                        let state = state.clone();
+                        let config = config.clone();
+                        let guard = LaneGuard {
+                            busy: Arc::clone(&busy),
+                            instance_id,
+                        };
+                        tokio::spawn(async move {
+                            let _guard = guard;
+                            run_lane(&state, &config, jobs).await;
+                        });
+                    }
+                }
+                Err(err) => warn!("outbound worker tick failed: {err}"),
             }
             tokio::time::sleep(config.poll_interval).await;
         }
     });
 }
 
+struct LaneGuard {
+    busy: Arc<Mutex<HashSet<InstanceId>>>,
+    instance_id: InstanceId,
+}
+
+impl Drop for LaneGuard {
+    fn drop(&mut self) {
+        self.busy.lock().remove(&self.instance_id);
+    }
+}
+
+type Lanes = Vec<(InstanceId, Vec<OutboundJob>)>;
+
+async fn due_lanes(state: &AppState, config: &WorkerConfig) -> evolution_core::Result<Lanes> {
+    let now = config.now.unwrap_or_else(Utc::now);
+    state
+        .store
+        .reclaim_stale_claims(now - ChronoDuration::seconds(30))
+        .await?;
+    let mut lanes: Lanes = Vec::new();
+    for job in state
+        .store
+        .list_claimable_jobs(config.batch_size, now)
+        .await?
+    {
+        match lanes.iter_mut().find(|(id, _)| *id == job.instance_id) {
+            Some((_, jobs)) => jobs.push(job),
+            None => lanes.push((job.instance_id, vec![job])),
+        }
+    }
+    Ok(lanes)
+}
+
+/// One pass over everything due, waiting for every lane to finish.
 pub async fn process_due_jobs(
     state: &AppState,
     config: &WorkerConfig,
 ) -> evolution_core::Result<WorkerTick> {
-    let now = config.now.unwrap_or_else(Utc::now);
-    let _ = state
-        .store
-        .reclaim_stale_claims(now - ChronoDuration::seconds(30))
-        .await?;
-    let jobs = state.store.list_claimable_jobs(config.batch_size).await?;
-    let mut instance_ids = Vec::new();
-    for job in &jobs {
-        if !instance_ids.contains(&job.instance_id) {
-            instance_ids.push(job.instance_id);
+    let mut running = tokio::task::JoinSet::new();
+    for (_, jobs) in due_lanes(state, config).await? {
+        let state = state.clone();
+        let config = config.clone();
+        running.spawn(async move { run_lane(&state, &config, jobs).await });
+    }
+    let mut total = WorkerTick::default();
+    while let Some(lane) = running.join_next().await {
+        match lane {
+            Ok(tick) => total.add(&tick),
+            Err(err) => warn!("outbound lane stopped: {err}"),
         }
     }
-    let instances = state.store.get_instances_by_ids(&instance_ids).await?;
+    Ok(total)
+}
+
+async fn run_lane(state: &AppState, config: &WorkerConfig, jobs: Vec<OutboundJob>) -> WorkerTick {
     let mut tick = WorkerTick::default();
+    let mut remaining = jobs.len();
     for job in jobs {
-        match process_one_job(state, config, &job, now, instances.get(&job.instance_id)).await {
+        let now = config.now.unwrap_or_else(Utc::now);
+        match process_one_job(state, config, &job, now).await {
             Ok(JobOutcome::Sent) => {
                 tick.claimed += 1;
                 tick.sent += 1;
             }
-            Ok(JobOutcome::Skipped) => {
-                tick.skipped += 1;
-            }
-            Ok(JobOutcome::Deferred) => {
-                tick.deferred += 1;
+            Ok(JobOutcome::Skipped) => tick.skipped += 1,
+            Ok(JobOutcome::Deferred) => tick.deferred += 1,
+            Ok(JobOutcome::NumberBlocked) => {
+                tick.deferred += remaining;
+                break;
             }
             Ok(JobOutcome::Failed) => {
                 tick.claimed += 1;
@@ -125,16 +194,59 @@ pub async fn process_due_jobs(
                 tick.failed += 1;
             }
         }
+        remaining -= 1;
     }
-    Ok(tick)
+    tick
+}
+
+impl WorkerTick {
+    fn add(&mut self, other: &Self) {
+        self.claimed += other.claimed;
+        self.sent += other.sent;
+        self.skipped += other.skipped;
+        self.deferred += other.deferred;
+        self.failed += other.failed;
+    }
 }
 
 enum JobOutcome {
     Sent,
     Skipped,
+    /// This job cannot go now; others on the same number may.
     Deferred,
+    /// Nothing on this number can go now.
+    NumberBlocked,
     Failed,
     LostClaim,
+}
+
+async fn within<T>(
+    limit: Duration,
+    call: impl Future<Output = Result<T, EngineError>>,
+) -> Result<T, EngineError> {
+    tokio::time::timeout(limit, call).await.unwrap_or_else(|_| {
+        Err(EngineError::Unconfirmed(format!(
+            "no answer within {} ms",
+            limit.as_millis()
+        )))
+    })
+}
+
+/// Return an unsent job to the queue and give its cap back.
+async fn put_back(
+    state: &AppState,
+    config: &WorkerConfig,
+    job: &OutboundJob,
+    now: chrono::DateTime<Utc>,
+) -> evolution_core::Result<bool> {
+    let held = state
+        .store
+        .release_claim(job.id, job.tenant_id, &config.worker_id)
+        .await?;
+    if held {
+        state.store.refund_daily_send(job.instance_id, now).await?;
+    }
+    Ok(held)
 }
 
 async fn process_one_job(
@@ -142,17 +254,10 @@ async fn process_one_job(
     config: &WorkerConfig,
     job: &OutboundJob,
     now: chrono::DateTime<Utc>,
-    preloaded: Option<&evolution_core::WhatsAppInstance>,
 ) -> evolution_core::Result<JobOutcome> {
-    let loaded;
-    let instance = if let Some(instance) = preloaded {
-        instance
-    } else {
-        loaded = match load_instance(state, job).await {
-            Ok(instance) => instance,
-            Err(_) => return Ok(JobOutcome::Deferred),
-        };
-        &loaded
+    let instance = &match load_instance(state, job).await {
+        Ok(instance) => instance,
+        Err(_) => return Ok(JobOutcome::Deferred),
     };
     let limit = state
         .store
@@ -160,7 +265,7 @@ async fn process_one_job(
         .await?;
 
     if limit.paused || limit.circuit_open {
-        return Ok(JobOutcome::Deferred);
+        return Ok(JobOutcome::NumberBlocked);
     }
     if evolution_core::in_quiet_hours_tz(
         now,
@@ -168,7 +273,7 @@ async fn process_one_job(
         limit.quiet_hours_end,
         &limit.timezone,
     ) {
-        return Ok(JobOutcome::Deferred);
+        return Ok(JobOutcome::NumberBlocked);
     }
     if state
         .store
@@ -179,6 +284,7 @@ async fn process_one_job(
             .store
             .mark_job_skipped(job.id, job.tenant_id, "recipient opted out")
             .await?;
+        complete_campaign_if_drained(state, job).await?;
         return Ok(JobOutcome::Skipped);
     }
     if state
@@ -195,17 +301,19 @@ async fn process_one_job(
     }
     if limit.unreplied_outbound >= limit.max_unreplied_outbound {
         pause_for_one_way(state, job, &limit).await?;
-        return Ok(JobOutcome::Deferred);
+        return Ok(JobOutcome::NumberBlocked);
     }
 
     let rendered_body = render_spintax(&job.body, &job.idempotency_key);
-    if config.enforce_pattern_matchers {
-        if pattern_blocks_send(state, job, &rendered_body, now).await? {
-            return Ok(JobOutcome::Deferred);
-        }
+    if config.enforce_pattern_matchers
+        && pattern_blocks_send(state, job, &rendered_body, now).await?
+    {
+        return Ok(JobOutcome::NumberBlocked);
+    }
+    if config.apply_jitter || config.enforce_pattern_matchers {
         let pacing = state.store.load_pacing_state(job.instance_id).await?;
         if pacing.rest_until.is_some_and(|until| now < until) {
-            return Ok(JobOutcome::Deferred);
+            return Ok(JobOutcome::NumberBlocked);
         }
     }
     if let Some(slot_id) = job.calendar_slot_id {
@@ -226,14 +334,21 @@ async fn process_one_job(
         }
     }
 
-    let status = state
-        .engine
-        .instance_status(&instance.engine_name)
-        .await
-        .map_err(evolution_core::CoreError::from)?;
+    let status = match within(
+        config.engine_timeout,
+        state.engine.instance_status(&instance.engine_name),
+    )
+    .await
+    {
+        Ok(status) => status,
+        Err(err) => {
+            warn!(instance_id = %job.instance_id, "engine status check failed: {err}");
+            return Ok(JobOutcome::NumberBlocked);
+        }
+    };
     if status.state != "open" {
         trip_disconnect(state, job, &status.state).await?;
-        return Ok(JobOutcome::Deferred);
+        return Ok(JobOutcome::NumberBlocked);
     }
 
     if !state
@@ -269,7 +384,10 @@ async fn process_one_job(
             } else if campaign.status == CampaignStatus::Paused
                 || !campaign.status.worker_may_claim()
             {
-                state.store.release_claim(job.id, job.tenant_id).await?;
+                state
+                    .store
+                    .release_claim(job.id, job.tenant_id, &config.worker_id)
+                    .await?;
                 return Ok(JobOutcome::Deferred);
             }
         }
@@ -297,7 +415,10 @@ async fn process_one_job(
                     )
                     .await;
             } else if !slot.status.worker_may_claim() {
-                state.store.release_claim(job.id, job.tenant_id).await?;
+                state
+                    .store
+                    .release_claim(job.id, job.tenant_id, &config.worker_id)
+                    .await?;
                 return Ok(JobOutcome::Deferred);
             }
         }
@@ -308,19 +429,35 @@ async fn process_one_job(
         .try_consume_daily_send(job.instance_id, now)
         .await?
     {
-        state.store.release_claim(job.id, job.tenant_id).await?;
+        state
+            .store
+            .release_claim(job.id, job.tenant_id, &config.worker_id)
+            .await?;
         return Ok(JobOutcome::Deferred);
     }
 
     if config.apply_jitter {
-        let delay = humanized_delay(state, job, &rendered_body, now).await?;
-        if delay > Duration::ZERO {
-            tokio::time::sleep(delay).await;
+        match next_pace(state, job, &rendered_body, now).await? {
+            PaceDecision::SendAfter(delay) => tokio::time::sleep(delay).await,
+            // Resting is recorded on the number; waiting here would only hold
+            // the claim. The next pass after the rest picks the job up.
+            PaceDecision::RestUntil(_) => {
+                put_back(state, config, job, now).await?;
+                return Ok(JobOutcome::NumberBlocked);
+            }
         }
     }
 
-    if !state.store.mark_job_sending(job.id, job.tenant_id).await? {
-        return Ok(JobOutcome::LostClaim);
+    if !state
+        .store
+        .mark_job_sending(job.id, job.tenant_id, &config.worker_id)
+        .await?
+    {
+        return Ok(if put_back(state, config, job, now).await? {
+            JobOutcome::Deferred
+        } else {
+            JobOutcome::LostClaim
+        });
     }
 
     // Re-read the job: a concurrent retry must observe `sent` and skip the engine call.
@@ -329,17 +466,14 @@ async fn process_one_job(
         return Ok(JobOutcome::Sent);
     }
 
-    match state
-        .engine
-        .send_text(
-            &instance.engine_name,
-            SendTextRequest {
-                to: job.recipient.clone(),
-                text: rendered_body.clone(),
-            },
-        )
-        .await
-    {
+    let send = state.engine.send_text(
+        &instance.engine_name,
+        SendTextRequest {
+            to: job.recipient.clone(),
+            text: rendered_body.clone(),
+        },
+    );
+    match within(config.engine_timeout, send).await {
         Ok(sent) => {
             let marked = state
                 .store
@@ -353,6 +487,7 @@ async fn process_one_job(
                 .store
                 .record_recipient_outbound(job.tenant_id, &job.recipient, now)
                 .await?;
+            state.store.schedule_next_step(job, now).await?;
             state
                 .store
                 .record_recent_send(job.instance_id, job.tenant_id, &rendered_body, now)
@@ -381,10 +516,15 @@ async fn process_one_job(
         }
         Err(err) => {
             let message = err.to_string();
+            // An unconfirmed send may have been delivered: fail it, never repeat it.
+            let retry = !matches!(err, EngineError::Unconfirmed(_) | EngineError::Parse(_));
             state
                 .store
-                .mark_job_failed(job.id, job.tenant_id, &message, true)
+                .mark_job_failed(job.id, job.tenant_id, &message, retry)
                 .await?;
+            if !retry {
+                complete_campaign_if_drained(state, job).await?;
+            }
             let updated = state
                 .store
                 .record_send_error(
@@ -410,7 +550,7 @@ async fn process_one_job(
                     .await?;
             }
             if let Some(slot_id) = job.calendar_slot_id {
-                if updated.circuit_open {
+                if updated.circuit_open || !retry {
                     let _ = state
                         .store
                         .transition_calendar_slot(
@@ -427,7 +567,10 @@ async fn process_one_job(
     }
 }
 
-async fn finalize_parent(state: &AppState, job: &OutboundJob) -> evolution_core::Result<()> {
+async fn complete_campaign_if_drained(
+    state: &AppState,
+    job: &OutboundJob,
+) -> evolution_core::Result<()> {
     if let Some(campaign_id) = job.campaign_id {
         if state
             .store
@@ -445,6 +588,11 @@ async fn finalize_parent(state: &AppState, job: &OutboundJob) -> evolution_core:
                 .await;
         }
     }
+    Ok(())
+}
+
+async fn finalize_parent(state: &AppState, job: &OutboundJob) -> evolution_core::Result<()> {
+    complete_campaign_if_drained(state, job).await?;
     if let Some(slot_id) = job.calendar_slot_id {
         let _ = state
             .store
@@ -591,12 +739,12 @@ async fn pattern_blocks_send(
     }
 }
 
-async fn humanized_delay(
+async fn next_pace(
     state: &AppState,
     job: &OutboundJob,
     body: &str,
     now: chrono::DateTime<Utc>,
-) -> evolution_core::Result<Duration> {
+) -> evolution_core::Result<PaceDecision> {
     let config = BurstRestConfig::default();
     let current = state.store.load_pacing_state(job.instance_id).await?;
     let entropy = rand::thread_rng().gen::<u16>();
@@ -605,11 +753,5 @@ async fn humanized_delay(
         .store
         .save_pacing_state(job.instance_id, &next, Some(now))
         .await?;
-    Ok(match decision {
-        PaceDecision::SendAfter(delay) => delay,
-        PaceDecision::RestUntil(until) => {
-            let millis = (until - now).num_milliseconds().max(0) as u64;
-            Duration::from_millis(millis)
-        }
-    })
+    Ok(decision)
 }

@@ -378,6 +378,13 @@ pub fn normalize_timezone(raw: &str) -> Result<String> {
     )))
 }
 
+/// `at` plus a delay, saturating instead of panicking on absurd values.
+fn add_delay(at: DateTime<Utc>, delay_secs: i64) -> DateTime<Utc> {
+    Duration::try_seconds(delay_secs)
+        .and_then(|delay| at.checked_add_signed(delay))
+        .unwrap_or(DateTime::<Utc>::MAX_UTC)
+}
+
 pub fn utc_date_key(now: DateTime<Utc>) -> String {
     format!("{:04}-{:02}-{:02}", now.year(), now.month(), now.day())
 }
@@ -818,7 +825,7 @@ impl Store {
         .bind(campaign.tenant_id.to_string())
         .execute(self.pool())
         .await?;
-        self.enqueue_campaign_jobs(&campaign).await?;
+        self.enqueue_campaign_jobs(&campaign, when).await?;
         self.get_campaign(scope, campaign_id).await
     }
 
@@ -892,7 +899,11 @@ impl Store {
         Ok(())
     }
 
-    async fn enqueue_campaign_jobs(&self, campaign: &Campaign) -> Result<()> {
+    async fn enqueue_campaign_jobs(
+        &self,
+        campaign: &Campaign,
+        starts_at: DateTime<Utc>,
+    ) -> Result<()> {
         let recipients = sqlx::query(
             "SELECT recipient FROM campaign_recipients
              WHERE campaign_id = ? AND tenant_id = ?",
@@ -902,7 +913,7 @@ impl Store {
         .fetch_all(self.reader())
         .await?;
         let steps = sqlx::query(
-            "SELECT id, body FROM campaign_steps
+            "SELECT id, body, step_index, delay_secs FROM campaign_steps
              WHERE campaign_id = ? AND tenant_id = ? ORDER BY step_index",
         )
         .bind(campaign.id.to_string())
@@ -913,17 +924,21 @@ impl Store {
         let mut tx = self.pool().begin().await?;
         for recipient_row in recipients {
             let recipient: String = recipient_row.try_get("recipient")?;
+            let mut due = starts_at;
             for step_row in &steps {
                 let step_id: String = step_row.try_get("id")?;
                 let body: String = step_row.try_get("body")?;
+                let step_index: i64 = step_row.try_get("step_index")?;
+                let delay_secs: i64 = step_row.try_get("delay_secs")?;
+                due = add_delay(due, delay_secs);
                 let key = idempotency_key(campaign.tenant_id, &recipient, &step_id);
                 let job_id = OutboundJobId::new();
                 match sqlx::query(
                     "INSERT INTO outbound_jobs
                      (id, organization_id, tenant_id, instance_id, campaign_id, calendar_slot_id,
                       step_id, recipient, body, idempotency_key, status, attempt_count,
-                      created_at, updated_at)
-                     VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 'pending', 0, ?, ?)",
+                      not_before, step_index, delay_secs, created_at, updated_at)
+                     VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?)",
                 )
                 .bind(job_id.to_string())
                 .bind(campaign.organization_id.to_string())
@@ -934,6 +949,9 @@ impl Store {
                 .bind(&recipient)
                 .bind(&body)
                 .bind(&key)
+                .bind(due.to_rfc3339())
+                .bind(step_index)
+                .bind(delay_secs)
                 .bind(&now)
                 .bind(&now)
                 .execute(&mut *tx)
@@ -977,28 +995,57 @@ impl Store {
         rows.iter().map(job_from_row).collect()
     }
 
-    /// Pending jobs whose parent campaign/slot is approved for sending.
-    /// Unapproved parents are excluded in SQL so the worker cannot claim them.
-    pub async fn list_claimable_jobs(&self, limit: i64) -> Result<Vec<OutboundJob>> {
+    /// Pending jobs whose parent is approved and whose time has come, at most
+    /// `per_instance` for each number so one busy number cannot hide another.
+    /// Recipients in cooldown sort last so they cannot hide ready ones.
+    pub async fn list_claimable_jobs(
+        &self,
+        per_instance: i64,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<OutboundJob>> {
+        let now = now.to_rfc3339();
         let rows = sqlx::query(
-            "SELECT j.id, j.organization_id, j.tenant_id, j.instance_id, j.campaign_id,
-                    j.calendar_slot_id, j.step_id, j.recipient, j.body, j.idempotency_key,
-                    j.status, j.claimed_at, j.claimed_by, j.provider_message_id, j.last_error,
-                    j.attempt_count, j.created_at, j.updated_at
-             FROM outbound_jobs j
-             LEFT JOIN campaigns c ON c.id = j.campaign_id
-             LEFT JOIN content_calendar_slots s ON s.id = j.calendar_slot_id
-             LEFT JOIN instance_rate_limits r ON r.instance_id = j.instance_id
-             WHERE j.status = 'pending'
-               AND (
-                    (j.campaign_id IS NOT NULL AND c.status IN ('scheduled', 'sending'))
-                    OR (j.calendar_slot_id IS NOT NULL AND s.status IN ('approved', 'queued'))
-               )
-               AND (r.instance_id IS NULL OR (r.paused = 0 AND r.circuit_open = 0))
-             ORDER BY j.created_at
-             LIMIT ?",
+            "WITH ready AS (
+                SELECT j.*, ROW_NUMBER() OVER (
+                    PARTITION BY j.instance_id
+                    ORDER BY
+                        CASE WHEN p.last_outbound_at IS NOT NULL
+                              AND unixepoch(p.last_outbound_at)
+                                  + COALESCE(r.min_recipient_cooldown_secs, 0) > unixepoch(?1)
+                             THEN 1 ELSE 0 END,
+                        j.created_at, j.step_index, j.id
+                ) AS place
+                FROM outbound_jobs j
+                LEFT JOIN campaigns c ON c.id = j.campaign_id
+                LEFT JOIN content_calendar_slots s ON s.id = j.calendar_slot_id
+                LEFT JOIN instance_rate_limits r ON r.instance_id = j.instance_id
+                LEFT JOIN recipient_suppressions p
+                    ON p.tenant_id = j.tenant_id AND p.recipient = j.recipient
+                WHERE j.status = 'pending'
+                  AND (j.not_before IS NULL OR j.not_before <= ?1)
+                  AND (
+                        (j.campaign_id IS NOT NULL AND c.status IN ('scheduled', 'sending'))
+                        OR (j.calendar_slot_id IS NOT NULL
+                            AND s.status IN ('approved', 'queued')
+                            AND s.scheduled_at <= ?1)
+                  )
+                  AND (r.instance_id IS NULL OR (r.paused = 0 AND r.circuit_open = 0))
+                  AND NOT EXISTS (
+                        SELECT 1 FROM outbound_jobs e
+                        WHERE e.campaign_id = j.campaign_id
+                          AND e.recipient = j.recipient
+                          AND e.step_index < j.step_index
+                          AND e.status IN ('pending', 'claimed', 'sending')
+                  )
+             )
+             SELECT id, organization_id, tenant_id, instance_id, campaign_id, calendar_slot_id,
+                    step_id, recipient, body, idempotency_key, status, claimed_at, claimed_by,
+                    provider_message_id, last_error, attempt_count, created_at, updated_at
+             FROM ready WHERE place <= ?2
+             ORDER BY place, created_at",
         )
-        .bind(limit)
+        .bind(now)
+        .bind(per_instance)
         .fetch_all(self.reader())
         .await?;
         rows.iter().map(job_from_row).collect()
@@ -1047,19 +1094,47 @@ impl Store {
         Ok(result.rows_affected() == 1)
     }
 
+    /// Last gate before the engine call. Pause, breaker, parent state and
+    /// opt-out are re-read in the same statement that commits to sending, so
+    /// anything that changed during the typing delay stops the message.
     pub async fn mark_job_sending(
         &self,
         job_id: OutboundJobId,
         tenant_id: TenantId,
+        worker_id: &str,
     ) -> Result<bool> {
         let result = sqlx::query(
             "UPDATE outbound_jobs
              SET status = 'sending', updated_at = ?
-             WHERE id = ? AND tenant_id = ? AND status = 'claimed'",
+             WHERE id = ? AND tenant_id = ? AND status = 'claimed' AND claimed_by = ?
+               AND NOT EXISTS (
+                    SELECT 1 FROM instance_rate_limits r
+                    WHERE r.instance_id = outbound_jobs.instance_id
+                      AND (r.paused = 1 OR r.circuit_open = 1)
+               )
+               AND NOT EXISTS (
+                    SELECT 1 FROM recipient_suppressions p
+                    WHERE p.tenant_id = outbound_jobs.tenant_id
+                      AND p.recipient = outbound_jobs.recipient
+                      AND p.opted_out = 1
+               )
+               AND (
+                    EXISTS (
+                        SELECT 1 FROM campaigns c
+                        WHERE c.id = outbound_jobs.campaign_id
+                          AND c.status IN ('scheduled', 'sending')
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM content_calendar_slots s
+                        WHERE s.id = outbound_jobs.calendar_slot_id
+                          AND s.status IN ('approved', 'queued')
+                    )
+               )",
         )
         .bind(Utc::now().to_rfc3339())
         .bind(job_id.to_string())
         .bind(tenant_id.to_string())
+        .bind(worker_id)
         .execute(self.pool())
         .await?;
         Ok(result.rows_affected() == 1)
@@ -1128,15 +1203,80 @@ impl Store {
         Ok(())
     }
 
-    pub async fn release_claim(&self, job_id: OutboundJobId, tenant_id: TenantId) -> Result<()> {
-        sqlx::query(
+    /// Put a claimed job back. Only the worker holding the claim can do it.
+    /// Returns whether the claim was still held.
+    pub async fn release_claim(
+        &self,
+        job_id: OutboundJobId,
+        tenant_id: TenantId,
+        worker_id: &str,
+    ) -> Result<bool> {
+        let result = sqlx::query(
             "UPDATE outbound_jobs
              SET status = 'pending', claimed_at = NULL, claimed_by = NULL, updated_at = ?
-             WHERE id = ? AND tenant_id = ? AND status = 'claimed'",
+             WHERE id = ? AND tenant_id = ? AND status = 'claimed' AND claimed_by = ?",
         )
         .bind(Utc::now().to_rfc3339())
         .bind(job_id.to_string())
         .bind(tenant_id.to_string())
+        .bind(worker_id)
+        .execute(self.pool())
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Give back one unit of today's cap for a message that never left.
+    pub async fn refund_daily_send(
+        &self,
+        instance_id: InstanceId,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE instance_rate_limits SET sent_count = sent_count - 1, updated_at = ?
+             WHERE instance_id = ? AND sent_on_date = ? AND sent_count > 0",
+        )
+        .bind(now.to_rfc3339())
+        .bind(instance_id.to_string())
+        .bind(utc_date_key(now))
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    /// The next step's delay counts from when this one was really sent.
+    pub async fn schedule_next_step(
+        &self,
+        job: &OutboundJob,
+        sent_at: DateTime<Utc>,
+    ) -> Result<()> {
+        let Some(campaign_id) = job.campaign_id else {
+            return Ok(());
+        };
+        let next = sqlx::query(
+            "SELECT id, delay_secs, not_before FROM outbound_jobs
+             WHERE campaign_id = ?1 AND recipient = ?2 AND status = 'pending'
+               AND step_index > (SELECT step_index FROM outbound_jobs WHERE id = ?3)
+             ORDER BY step_index LIMIT 1",
+        )
+        .bind(campaign_id.to_string())
+        .bind(&job.recipient)
+        .bind(job.id.to_string())
+        .fetch_optional(self.pool())
+        .await?;
+        let Some(row) = next else {
+            return Ok(());
+        };
+        let mut due = add_delay(sent_at, row.try_get("delay_secs")?);
+        if let Some(planned) = row.try_get::<Option<String>, _>("not_before")? {
+            due = due.max(parse_time(planned)?);
+        }
+        sqlx::query(
+            "UPDATE outbound_jobs SET not_before = ?, updated_at = ?
+             WHERE id = ? AND status = 'pending'",
+        )
+        .bind(due.to_rfc3339())
+        .bind(Utc::now().to_rfc3339())
+        .bind(row.try_get::<String, _>("id")?)
         .execute(self.pool())
         .await?;
         Ok(())
@@ -1839,13 +1979,13 @@ mod tests {
             .unwrap();
         store.approve_campaign(scope, campaign.id).await.unwrap();
         // Approved but not scheduled: no jobs, and worker query stays empty.
-        let jobs = store.list_claimable_jobs(10).await.unwrap();
+        let jobs = store.list_claimable_jobs(10, Utc::now()).await.unwrap();
         assert!(jobs.is_empty());
         store
             .schedule_campaign(scope, campaign.id, None)
             .await
             .unwrap();
-        let jobs = store.list_claimable_jobs(10).await.unwrap();
+        let jobs = store.list_claimable_jobs(10, Utc::now()).await.unwrap();
         assert_eq!(jobs.len(), 1);
     }
 }
