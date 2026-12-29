@@ -4,8 +4,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use evolution_core::{
-    AuthContext, InboundMessage, InstanceId, NewInboundMessage, PairingCode, PairingQr, TenantId,
-    WebhookSubscription,
+    AuthContext, InboundFilter, InboundMessage, InstanceId, NewInboundMessage, Page, PairingCode,
+    PairingQr, TenantId, WebhookSubscription,
 };
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
@@ -118,6 +118,9 @@ struct WebhookAck {
 struct TenantQuery {
     tenant_id: Option<String>,
     instance_id: Option<String>,
+    chat_id: Option<String>,
+    limit: Option<u32>,
+    before: Option<String>,
 }
 
 async fn list_inbound_messages(
@@ -138,7 +141,18 @@ async fn list_inbound_messages(
     Ok(Json(
         state
             .store
-            .list_inbound_messages(auth.scope, tenant_id, instance_id)
+            .list_inbound_messages(
+                auth.scope,
+                &InboundFilter {
+                    tenant_id,
+                    instance_id,
+                    chat_id: query.chat_id,
+                    page: Page {
+                        limit: query.limit,
+                        before: query.before,
+                    },
+                },
+            )
             .await?,
     ))
 }
@@ -204,7 +218,14 @@ async fn list_deliveries(
     Ok(Json(
         state
             .store
-            .list_webhook_deliveries(auth.scope, tenant_id)
+            .list_webhook_deliveries(
+                auth.scope,
+                tenant_id,
+                &Page {
+                    limit: query.limit,
+                    before: query.before,
+                },
+            )
             .await?,
     ))
 }

@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::Row;
+use sqlx::{QueryBuilder, Row};
 
 use crate::auth::generate_token;
 use crate::error::{CoreError, Result};
@@ -9,6 +9,7 @@ use crate::ids::{
     WebhookSubscriptionId,
 };
 use crate::models::{AuthScope, WhatsAppInstance};
+use crate::page::Page;
 use crate::store::Store;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -108,6 +109,14 @@ impl WebhookInstanceAuth {
 pub struct InsertInboundResult {
     pub message: InboundMessage,
     pub inserted: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct InboundFilter {
+    pub tenant_id: Option<TenantId>,
+    pub instance_id: Option<InstanceId>,
+    pub chat_id: Option<String>,
+    pub page: Page,
 }
 
 impl Store {
@@ -294,111 +303,50 @@ impl Store {
     pub async fn list_inbound_messages(
         &self,
         scope: AuthScope,
+        filter: &InboundFilter,
+    ) -> Result<Vec<InboundMessage>> {
+        let (tenant_id, instance_id) = self
+            .narrow(scope, filter.tenant_id, filter.instance_id)
+            .await?;
+        let mut query =
+            QueryBuilder::new("SELECT * FROM inbound_messages WHERE organization_id = ");
+        query.push_bind(scope.organization_id().to_string());
+        if let Some(tenant_id) = tenant_id {
+            query.push(" AND tenant_id = ");
+            query.push_bind(tenant_id.to_string());
+        }
+        if let Some(instance_id) = instance_id {
+            query.push(" AND instance_id = ");
+            query.push_bind(instance_id.to_string());
+        }
+        if let Some(chat_id) = &filter.chat_id {
+            query.push(" AND chat_id = ");
+            query.push_bind(chat_id.clone());
+        }
+        filter.page.push(&mut query, "inbound_messages");
+        let rows = query.build().fetch_all(self.reader()).await?;
+        rows.iter().map(inbound_from_row).collect()
+    }
+
+    /// The tenant and instance to filter by: what was asked for, limited to
+    /// what the caller may see.
+    async fn narrow(
+        &self,
+        scope: AuthScope,
         tenant_id: Option<TenantId>,
         instance_id: Option<InstanceId>,
-    ) -> Result<Vec<InboundMessage>> {
+    ) -> Result<(Option<TenantId>, Option<InstanceId>)> {
         if let Some(tenant_id) = tenant_id {
             self.get_tenant(scope, tenant_id).await?;
         }
         if let Some(instance_id) = instance_id {
             self.get_instance(scope, instance_id).await?;
         }
-
-        let rows = match (scope, tenant_id, instance_id) {
-            (
-                AuthScope::Tenant {
-                    organization_id,
-                    tenant_id,
-                }
-                | AuthScope::Instance {
-                    organization_id,
-                    tenant_id,
-                    ..
-                },
-                requested_tenant,
-                instance_id,
-            ) => {
-                if requested_tenant.is_some_and(|id| id != tenant_id) {
-                    return Err(CoreError::Forbidden);
-                }
-                if let Some(instance_id) = instance_id {
-                    sqlx::query(
-                        "SELECT * FROM inbound_messages
-                         WHERE organization_id = ? AND tenant_id = ? AND instance_id = ?
-                         ORDER BY created_at DESC",
-                    )
-                    .bind(organization_id.to_string())
-                    .bind(tenant_id.to_string())
-                    .bind(instance_id.to_string())
-                    .fetch_all(self.reader())
-                    .await?
-                } else {
-                    sqlx::query(
-                        "SELECT * FROM inbound_messages
-                         WHERE organization_id = ? AND tenant_id = ?
-                         ORDER BY created_at DESC",
-                    )
-                    .bind(organization_id.to_string())
-                    .bind(tenant_id.to_string())
-                    .fetch_all(self.reader())
-                    .await?
-                }
-            }
-            (AuthScope::Overseer { organization_id }, tenant_id, instance_id) => {
-                match (tenant_id, instance_id) {
-                    (Some(tenant_id), Some(instance_id)) => {
-                        sqlx::query(
-                            "SELECT * FROM inbound_messages
-                             WHERE organization_id = ? AND tenant_id = ? AND instance_id = ?
-                             ORDER BY created_at DESC",
-                        )
-                        .bind(organization_id.to_string())
-                        .bind(tenant_id.to_string())
-                        .bind(instance_id.to_string())
-                        .fetch_all(self.reader())
-                        .await?
-                    }
-                    (Some(tenant_id), None) => {
-                        sqlx::query(
-                            "SELECT * FROM inbound_messages
-                             WHERE organization_id = ? AND tenant_id = ?
-                             ORDER BY created_at DESC",
-                        )
-                        .bind(organization_id.to_string())
-                        .bind(tenant_id.to_string())
-                        .fetch_all(self.reader())
-                        .await?
-                    }
-                    (None, Some(instance_id)) => {
-                        sqlx::query(
-                            "SELECT * FROM inbound_messages
-                             WHERE organization_id = ? AND instance_id = ?
-                             ORDER BY created_at DESC",
-                        )
-                        .bind(organization_id.to_string())
-                        .bind(instance_id.to_string())
-                        .fetch_all(self.reader())
-                        .await?
-                    }
-                    (None, None) => {
-                        sqlx::query(
-                            "SELECT * FROM inbound_messages
-                             WHERE organization_id = ?
-                             ORDER BY created_at DESC",
-                        )
-                        .bind(organization_id.to_string())
-                        .fetch_all(self.reader())
-                        .await?
-                    }
-                }
-            }
-        };
-        let mut messages: Vec<InboundMessage> =
-            rows.iter().map(inbound_from_row).collect::<Result<_>>()?;
-        if let Some(scoped_instance) = scope.instance_id() {
-            messages.retain(|message| message.instance_id == scoped_instance);
+        let tenant = scope.tenant_id();
+        if tenant.is_some() && tenant_id.is_some() && tenant != tenant_id {
+            return Err(CoreError::Forbidden);
         }
-        Ok(messages)
+        Ok((tenant.or(tenant_id), scope.instance_id().or(instance_id)))
     }
 
     pub async fn create_webhook_subscription(
@@ -601,58 +549,26 @@ impl Store {
         &self,
         scope: AuthScope,
         tenant_id: Option<TenantId>,
+        page: &Page,
     ) -> Result<Vec<WebhookDelivery>> {
+        let (tenant_id, instance_id) = self.narrow(scope, tenant_id, None).await?;
+        let mut query =
+            QueryBuilder::new("SELECT * FROM webhook_deliveries WHERE organization_id = ");
+        query.push_bind(scope.organization_id().to_string());
         if let Some(tenant_id) = tenant_id {
-            self.get_tenant(scope, tenant_id).await?;
+            query.push(" AND tenant_id = ");
+            query.push_bind(tenant_id.to_string());
         }
-        let rows = match (scope, tenant_id) {
-            (
-                AuthScope::Tenant {
-                    organization_id,
-                    tenant_id,
-                }
-                | AuthScope::Instance {
-                    organization_id,
-                    tenant_id,
-                    ..
-                },
-                requested,
-            ) => {
-                if requested.is_some_and(|id| id != tenant_id) {
-                    return Err(CoreError::Forbidden);
-                }
-                sqlx::query(
-                    "SELECT * FROM webhook_deliveries
-                     WHERE organization_id = ? AND tenant_id = ?
-                     ORDER BY created_at DESC",
-                )
-                .bind(organization_id.to_string())
-                .bind(tenant_id.to_string())
-                .fetch_all(self.reader())
-                .await?
-            }
-            (AuthScope::Overseer { organization_id }, Some(tenant_id)) => {
-                sqlx::query(
-                    "SELECT * FROM webhook_deliveries
-                     WHERE organization_id = ? AND tenant_id = ?
-                     ORDER BY created_at DESC",
-                )
-                .bind(organization_id.to_string())
-                .bind(tenant_id.to_string())
-                .fetch_all(self.reader())
-                .await?
-            }
-            (AuthScope::Overseer { organization_id }, None) => {
-                sqlx::query(
-                    "SELECT * FROM webhook_deliveries
-                     WHERE organization_id = ?
-                     ORDER BY created_at DESC",
-                )
-                .bind(organization_id.to_string())
-                .fetch_all(self.reader())
-                .await?
-            }
-        };
+        // The payload carries message text, so a token for one line sees only that line's.
+        if let Some(instance_id) = instance_id {
+            query.push(
+                " AND inbound_message_id IN (SELECT id FROM inbound_messages WHERE instance_id = ",
+            );
+            query.push_bind(instance_id.to_string());
+            query.push(")");
+        }
+        page.push(&mut query, "webhook_deliveries");
+        let rows = query.build().fetch_all(self.reader()).await?;
         rows.iter().map(delivery_from_row).collect()
     }
 }

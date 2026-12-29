@@ -323,6 +323,8 @@ struct AuditLogQuery {
     outcome: Option<String>,
     action: Option<String>,
     instance_id: Option<String>,
+    limit: Option<u32>,
+    before: Option<String>,
 }
 
 async fn list_audit_logs(
@@ -343,6 +345,10 @@ async fn list_audit_logs(
             .as_deref()
             .map(parse_instance_id)
             .transpose()?,
+        page: evolution_core::Page {
+            limit: query.limit,
+            before: query.before,
+        },
     };
     Ok(Json(
         state

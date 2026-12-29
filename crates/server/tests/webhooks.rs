@@ -702,3 +702,93 @@ async fn pairing_code_is_for_administrators_of_the_line() {
     let (status, _) = ask(agent.raw_token, good).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
+
+async fn get(fixture: &Fixture, token: &str, path: &str) -> Vec<Value> {
+    let (status, rows) = api(&fixture.app, "GET", path, Some(token), None).await;
+    assert_eq!(status, StatusCode::OK, "{path}: {rows}");
+    rows.as_array().unwrap().clone()
+}
+
+#[tokio::test]
+async fn lists_are_capped_and_page_through_every_row_once() {
+    let fixture = seed().await;
+    // One timestamp for every row, so only the id can order them.
+    let insert = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 620)
+        INSERT INTO inbound_messages
+            (id, organization_id, tenant_id, instance_id, provider_message_id, chat_id,
+             from_me, payload, created_at)
+        SELECT printf('00000000-0000-7000-8000-%012d', i), organization_id, tenant_id, id, printf('m-%04d', i),
+               CASE WHEN i % 2 = 0 THEN 'even' ELSE 'odd' END, 0, '{}', '2026-01-01T00:00:00Z'
+        FROM n, whatsapp_instances WHERE whatsapp_instances.id = ?";
+    sqlx::query(insert)
+        .bind(&fixture.instance_a_id)
+        .execute(fixture.store.pool())
+        .await
+        .unwrap();
+    let token = fixture.tenant_a_token.as_str();
+
+    let default = get(&fixture, token, "/api/inbound-messages").await;
+    assert_eq!(default.len(), 100);
+    let greedy = get(&fixture, token, "/api/inbound-messages?limit=100000").await;
+    assert_eq!(greedy.len(), 500);
+    for action in ["pause", "resume"] {
+        let path = format!("/api/instances/{}/{action}", fixture.instance_a_id);
+        let (status, _) = api(&fixture.app, "POST", &path, Some(token), None).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let audit = get(&fixture, token, "/api/audit-logs?limit=1").await;
+    assert_eq!(audit.len(), 1);
+
+    let mut seen = Vec::new();
+    let mut path = "/api/inbound-messages?chat_id=even&limit=70".to_string();
+    loop {
+        let page = get(&fixture, token, &path).await;
+        let Some(last) = page.last() else { break };
+        path = format!(
+            "/api/inbound-messages?chat_id=even&limit=70&before={}",
+            last["id"].as_str().unwrap()
+        );
+        assert!(page.iter().all(|row| row["chat_id"] == "even"));
+        seen.extend(
+            page.iter()
+                .map(|row| row["id"].as_str().unwrap().to_string()),
+        );
+    }
+    let mut expected: Vec<String> = (1..=310)
+        .map(|i| format!("00000000-0000-7000-8000-{:012}", i * 2))
+        .collect();
+    expected.reverse();
+    assert_eq!(seen, expected);
+}
+
+#[tokio::test]
+async fn an_agent_for_one_line_cannot_read_another_lines_deliveries() {
+    let fixture = seed().await;
+    subscribe(&fixture, "http://127.0.0.1:9/hook".into()).await;
+    receive(&fixture, "private").await;
+    let tenant = fixture.tenant_a_token.as_str();
+    let (status, other) = api(
+        &fixture.app,
+        "POST",
+        "/api/instances",
+        Some(tenant),
+        Some(json!({ "name": "second line" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{other}");
+
+    let mut seen = Vec::new();
+    for instance_id in [other["id"].as_str().unwrap(), &fixture.instance_a_id] {
+        let (_, issued) = api(
+            &fixture.app,
+            "POST",
+            "/api/tokens",
+            Some(tenant),
+            Some(json!({ "scope": "instance", "instance_id": instance_id, "name": "agent" })),
+        )
+        .await;
+        let agent = issued["token"].as_str().unwrap();
+        seen.push(get(&fixture, agent, "/api/webhooks/deliveries").await.len());
+    }
+    assert_eq!(seen, [0, 1]);
+}

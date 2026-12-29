@@ -683,7 +683,7 @@ Error bodies are `{ "error": "<code>", "message": "<text>" }` with codes
 
 | Method | Path | Notes |
 |---|---|---|
-| `GET` | `/api/inbound-messages` | Optional `tenant_id`, `instance_id` |
+| `GET` | `/api/inbound-messages` | Optional `tenant_id`, `instance_id`, `chat_id`, `limit`, `before` |
 | `POST` | `/api/instances/{instance_id}/stage-send` | Draft outbound (`to`, `text`); InstanceAgent allowed |
 | `GET` | `/api/instances/{instance_id}/recipient-state?recipient=` | Opt-out and cooldown |
 | `POST` | `/api/instances/{instance_id}/inbound-replies` | Reset unreplied outbound counter |
@@ -693,6 +693,10 @@ Error bodies are `{ "error": "<code>", "message": "<text>" }` with codes
 | `POST` | `/api/approvals/{approval_id}/approve` | Admin only |
 | `POST` | `/api/approvals/{approval_id}/reject` | Admin only |
 | `POST` | `/api/approvals/{approval_id}/request-edit` | `{ "note": "…" }` |
+
+Inbound messages, deliveries and audit logs come newest first, 100 rows at a
+time and never more than 500. For the next page, pass the last row's id as
+`before`.
 
 ### Outreach and calendar
 
@@ -720,7 +724,7 @@ Error bodies are `{ "error": "<code>", "message": "<text>" }` with codes
 | `GET` `POST` | `/api/tokens` | List metadata / issue (`scope`, optional `tenant_id`, `instance_id`, `name`, `expires_at`) |
 | `POST` | `/api/tokens/{token_id}/revoke` | Revoke and evict auth cache |
 | `GET` `POST` | `/api/webhooks/subscriptions` | Tenant subscriber URLs (`http://` or `https://`) |
-| `GET` | `/api/webhooks/deliveries` | Deliveries with status, attempts and last error |
+| `GET` | `/api/webhooks/deliveries` | Deliveries with status, attempts and last error. Optional `tenant_id`, `limit`, `before` |
 | `POST` | `/api/instances/{instance_id}/webhook-secret` | Rotate; optional `{ "grace_hours": 24 }` |
 | `POST` | `/webhooks/evolution/{instance_id}` | Inbound Evolution events; HMAC or shared secret |
 | `POST` | `/api/bootstrap` | Empty-database init |
@@ -742,7 +746,7 @@ an `id` they have already handled.
 
 | Method | Path | Notes |
 |---|---|---|
-| `GET` | `/api/audit-logs` | Optional `tenant_id`, `outcome`, `action`, `instance_id` |
+| `GET` | `/api/audit-logs` | Optional `tenant_id`, `outcome`, `action`, `instance_id`, `limit`, `before` |
 
 ### MCP
 

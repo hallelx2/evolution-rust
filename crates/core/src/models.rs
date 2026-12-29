@@ -190,6 +190,7 @@ pub struct AuditLogFilter {
     pub outcome: Option<String>,
     pub action: Option<String>,
     pub instance_id: Option<InstanceId>,
+    pub page: crate::page::Page,
 }
 
 #[derive(Debug, Clone, Copy)]

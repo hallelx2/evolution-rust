@@ -73,6 +73,8 @@ export type PairingCode = {
   code: string;
   expires_in_secs: number;
 };
+/** Rows per request, the server's default. A full page means there may be more. */
+export const PAGE_SIZE = 100;
 export type RateLimit = {
   instance_id: string;
   daily_cap: number;
@@ -285,10 +287,12 @@ export const api = {
     request<Message[]>(
       `/api/instances/${id}/messages?chat_id=${encodeURIComponent(chatId)}`,
     ),
-  inbound: (tenantId?: string) =>
-    request<InboundMessage[]>(
-      tenantId ? `/api/inbound-messages?tenant_id=${tenantId}` : "/api/inbound-messages",
-    ),
+  inbound: (query: {
+    instance_id: string;
+    chat_id?: string;
+    limit?: string;
+    before?: string;
+  }) => request<InboundMessage[]>(`/api/inbound-messages?${new URLSearchParams(query)}`),
   recipientState: (id: string, recipient: string) =>
     request<RecipientState>(
       `/api/instances/${id}/recipient-state?recipient=${encodeURIComponent(recipient)}`,

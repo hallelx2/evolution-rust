@@ -11,6 +11,7 @@ pub mod ids;
 pub mod inbox;
 pub mod models;
 pub mod outreach;
+pub mod page;
 pub mod store;
 
 pub use anti_ban::{
@@ -34,8 +35,8 @@ pub use ids::{
     WebhookDeliveryId, WebhookSubscriptionId,
 };
 pub use inbox::{
-    DueDelivery, InboundMessage, InsertInboundResult, NewInboundMessage, WebhookDelivery,
-    WebhookInstanceAuth, WebhookSubscription,
+    DueDelivery, InboundFilter, InboundMessage, InsertInboundResult, NewInboundMessage,
+    WebhookDelivery, WebhookInstanceAuth, WebhookSubscription,
 };
 pub use models::{
     AuditLog, AuditLogFilter, AuthContext, AuthScope, ContactNote, IssuedToken, Organization,
@@ -47,4 +48,5 @@ pub use outreach::{
     CampaignStatus, CampaignStep, InstanceRateLimit, OutboundJob, OutboundJobStatus,
     RateLimitDefaults, RecipientSuppression,
 };
+pub use page::Page;
 pub use store::Store;
