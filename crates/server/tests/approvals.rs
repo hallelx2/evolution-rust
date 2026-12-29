@@ -239,6 +239,7 @@ impl Fixture {
             from_me: false,
             push_name: None,
             text: Some("hello".into()),
+            content: Default::default(),
             message_timestamp: None,
             payload: Value::Null,
             payload_json: None,

@@ -125,6 +125,7 @@ mod tests {
             push_name: Some("Ada".into()),
             text: Some("hello".into()),
             timestamp: Some(1),
+            content: Default::default(),
         }
     }
 

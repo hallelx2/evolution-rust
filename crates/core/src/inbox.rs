@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{QueryBuilder, Row};
 
 use crate::auth::generate_token;
+use crate::engine::{Content, MediaInfo};
 use crate::error::{CoreError, Result};
 use crate::ids::{
     InboundMessageId, InstanceId, OrganizationId, TenantId, WebhookDeliveryId,
@@ -23,6 +24,9 @@ pub struct InboundMessage {
     pub from_me: bool,
     pub push_name: Option<String>,
     pub text: Option<String>,
+    /// See [`Content::kind`]. Unknown for messages stored before it was kept.
+    pub kind: Option<String>,
+    pub media: Option<MediaInfo>,
     pub message_timestamp: Option<i64>,
     pub payload: serde_json::Value,
     pub created_at: DateTime<Utc>,
@@ -46,6 +50,7 @@ pub struct NewInboundMessage {
     pub from_me: bool,
     pub push_name: Option<String>,
     pub text: Option<String>,
+    pub content: Content,
     pub message_timestamp: Option<i64>,
     pub payload: serde_json::Value,
     /// Pre-serialized payload JSON. When present, insert skips a second encode.
@@ -328,6 +333,22 @@ impl Store {
         rows.iter().map(inbound_from_row).collect()
     }
 
+    /// A message, its number, and what the engine needs to fetch its file.
+    pub async fn inbound_media(
+        &self,
+        scope: AuthScope,
+        id: InboundMessageId,
+    ) -> Result<(InboundMessage, WhatsAppInstance, Option<String>)> {
+        let row = sqlx::query("SELECT * FROM inbound_messages WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(self.reader())
+            .await?
+            .ok_or(CoreError::NotFound)?;
+        let message = inbound_from_row(&row)?;
+        let instance = self.get_instance(scope, message.instance_id).await?;
+        Ok((message, instance, row.try_get("media_ref")?))
+    }
+
     /// The tenant and instance to filter by: what was asked for, limited to
     /// what the caller may see.
     async fn narrow(
@@ -585,6 +606,7 @@ fn parse_time(raw: String) -> Result<DateTime<Utc>> {
 
 pub(crate) fn inbound_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<InboundMessage> {
     let payload_raw: String = row.try_get("payload")?;
+    let media_raw: Option<String> = row.try_get("media")?;
     let from_me: i64 = row.try_get("from_me")?;
     Ok(InboundMessage {
         id: parse_id(row.try_get::<String, _>("id")?)?,
@@ -596,6 +618,8 @@ pub(crate) fn inbound_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<InboundM
         from_me: from_me != 0,
         push_name: row.try_get("push_name")?,
         text: row.try_get("text")?,
+        kind: row.try_get("kind")?,
+        media: media_raw.and_then(|raw| serde_json::from_str(&raw).ok()),
         message_timestamp: row.try_get("message_timestamp")?,
         payload: serde_json::from_str(&payload_raw).unwrap_or_else(|_| serde_json::json!({})),
         created_at: parse_time(row.try_get::<String, _>("created_at")?)?,
@@ -677,6 +701,8 @@ pub(crate) fn message_event(message: &InboundMessage, event: &str) -> serde_json
         "from_me": message.from_me,
         "push_name": message.push_name,
         "text": message.text,
+        "kind": message.kind,
+        "media": message.media,
         "timestamp": message.message_timestamp,
     })
 }

@@ -4,10 +4,11 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use evolution_core::{
-    AuthContext, InboundFilter, InboundMessage, InstanceId, NewInboundMessage, Page, PairingCode,
-    PairingQr, TenantId, WebhookSubscription,
+    AuthContext, Content, InboundFilter, InboundMessage, InstanceId, MediaInfo, NewInboundMessage,
+    Page, PairingCode, PairingQr, TenantId, WebhookSubscription,
 };
 use hmac::{Hmac, Mac};
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::Sha256;
@@ -490,17 +491,137 @@ struct WebhookKey {
     from_me: Option<bool>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 struct WebhookMessage {
     conversation: Option<String>,
-    #[serde(rename = "extendedTextMessage")]
     extended_text_message: Option<ExtendedText>,
     text: Option<String>,
+    image_message: Option<WebhookFile>,
+    video_message: Option<WebhookFile>,
+    ptv_message: Option<WebhookFile>,
+    audio_message: Option<WebhookFile>,
+    document_message: Option<WebhookFile>,
+    sticker_message: Option<WebhookFile>,
+    location_message: Option<IgnoredAny>,
+    live_location_message: Option<IgnoredAny>,
+    contact_message: Option<IgnoredAny>,
+    contacts_array_message: Option<IgnoredAny>,
+    poll_creation_message: Option<IgnoredAny>,
+    #[serde(rename = "pollCreationMessageV2")]
+    poll_creation_message_v2: Option<IgnoredAny>,
+    #[serde(rename = "pollCreationMessageV3")]
+    poll_creation_message_v3: Option<IgnoredAny>,
+    reaction_message: Option<IgnoredAny>,
+    /// Envelopes around another message.
+    ephemeral_message: Option<Wrapper>,
+    document_with_caption_message: Option<Wrapper>,
+    view_once_message: Option<Wrapper>,
+    #[serde(rename = "viewOnceMessageV2")]
+    view_once_message_v2: Option<Wrapper>,
+    #[serde(rename = "viewOnceMessageV2Extension")]
+    view_once_message_v2_extension: Option<Wrapper>,
+}
+
+#[derive(Deserialize)]
+struct Wrapper {
+    message: Option<Box<WebhookMessage>>,
 }
 
 #[derive(Deserialize)]
 struct ExtendedText {
     text: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct WebhookFile {
+    mimetype: Option<String>,
+    caption: Option<String>,
+    file_name: Option<String>,
+    title: Option<String>,
+    file_length: Option<Value>,
+    ptt: Option<bool>,
+    view_once: Option<bool>,
+}
+
+impl WebhookMessage {
+    /// The text, or the caption of a file, and what the message is.
+    fn read(self) -> (Option<String>, Content) {
+        let mut message = self;
+        let mut view_once = false;
+        loop {
+            let once = message
+                .view_once_message
+                .take()
+                .or(message.view_once_message_v2.take())
+                .or(message.view_once_message_v2_extension.take());
+            view_once |= once.is_some();
+            let wrapper = once
+                .or(message.ephemeral_message.take())
+                .or(message.document_with_caption_message.take());
+            match wrapper.and_then(|wrapper| wrapper.message) {
+                Some(inner) => message = *inner,
+                None => break,
+            }
+        }
+        let text = message
+            .conversation
+            .or(message.extended_text_message.and_then(|ext| ext.text))
+            .or(message.text);
+        let video = message.video_message.or(message.ptv_message);
+        let files = [
+            ("image", message.image_message),
+            ("video", video),
+            ("audio", message.audio_message),
+            ("document", message.document_message),
+            ("sticker", message.sticker_message),
+        ];
+        let file = files
+            .into_iter()
+            .find_map(|(kind, file)| file.map(|file| (kind, file)));
+        if let Some((kind, file)) = file {
+            let voice = kind == "audio" && file.ptt == Some(true);
+            let size = file.file_length.as_ref().and_then(integer);
+            let content = Content {
+                kind: Some(if voice { "voice" } else { kind }.to_string()),
+                media: Some(MediaInfo::new(
+                    file.mimetype,
+                    size.and_then(|size| size.try_into().ok()),
+                    file.file_name.or(file.title),
+                    view_once || file.view_once == Some(true),
+                )),
+                media_ref: None,
+            };
+            return (text.or(file.caption), content);
+        }
+        let polls = [
+            message.poll_creation_message,
+            message.poll_creation_message_v2,
+            message.poll_creation_message_v3,
+        ];
+        let kind = if text.is_some() {
+            "text"
+        } else if message.location_message.is_some() || message.live_location_message.is_some() {
+            "location"
+        } else if message.contact_message.is_some() || message.contacts_array_message.is_some() {
+            "contact"
+        } else if polls.iter().any(Option::is_some) {
+            "poll"
+        } else if message.reaction_message.is_some() {
+            "reaction"
+        } else {
+            "other"
+        };
+        let kind = Some(kind.to_string());
+        (
+            text,
+            Content {
+                kind,
+                ..Content::default()
+            },
+        )
+    }
 }
 
 impl WebhookEnvelope {
@@ -513,9 +634,9 @@ impl WebhookEnvelope {
     }
 }
 
-/// Seconds since 1970, from a number, a string or a serialised `Long`. An odd
-/// timestamp must not cost the message.
-fn seconds(value: &Value) -> Option<i64> {
+/// From a number, a string or a serialised `Long`. An odd timestamp or size
+/// must not cost the message.
+fn integer(value: &Value) -> Option<i64> {
     value
         .as_i64()
         .or_else(|| value.as_str()?.parse().ok())
@@ -540,16 +661,11 @@ fn normalize_upsert(
     envelope: Value,
     payload_json: Option<String>,
 ) -> Option<NewInboundMessage> {
-    let text = item
-        .message
-        .and_then(|message| {
-            message
-                .conversation
-                .or(message.extended_text_message.and_then(|ext| ext.text))
-                .or(message.text)
-        })
-        .or(item.conversation)
-        .or(item.text);
+    let (text, mut content) = item.message.unwrap_or_default().read();
+    let text = text.or(item.conversation).or(item.text);
+    if text.is_some() && content.media.is_none() {
+        content.kind = Some("text".into());
+    }
     let (key_id, key_jid, key_from_me) = item.key.map_or((None, None, None), |key| {
         (key.id, key.remote_jid, key.from_me)
     });
@@ -570,11 +686,12 @@ fn normalize_upsert(
             .unwrap_or(false),
         push_name: item.push_name,
         text,
+        content,
         message_timestamp: item
             .message_timestamp_camel
             .or(item.timestamp)
             .as_ref()
-            .and_then(seconds),
+            .and_then(integer),
         payload: envelope,
         payload_json,
     })

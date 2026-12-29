@@ -5,9 +5,13 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Mutex};
 use tokio::time::Instant;
-use whatsapp_rust::download::MediaType;
+use whatsapp_rust::download::{ClientDownloadError, DownloadLimits, DownloadParams, MediaType};
+use whatsapp_rust::features::{MediaRetryResult, MediaReuploadRequest};
 use whatsapp_rust::media::{
     audio_message, document_message, image_message, video_message, AudioOptions, DocumentOptions,
     ImageOptions, VideoOptions,
@@ -21,12 +25,12 @@ use whatsapp_rust::UploadOptions;
 use whatsapp_rust::{HookResult, InboundDurabilityHook};
 
 use super::super::{
-    Chat, EngineError, Group, InboundEvent, InboundSink, InstanceStatus, Media, MediaKind, Message,
-    MessageKey, NumberCheck, Outgoing, PairingCode, PairingQr, Performed, Presence,
-    SendTextRequest, SentMessage,
+    Chat, Content, EngineError, Group, InboundEvent, InboundSink, InstanceStatus, Media, MediaInfo,
+    MediaKind, MediaRequest, Message, MessageKey, NumberCheck, Outgoing, PairingCode, PairingQr,
+    Performed, Presence, SendTextRequest, SentMessage, MAX_MEDIA_BYTES,
 };
 use super::cache::ChatCache;
-use super::{outgoing, NativeTransport};
+use super::{no_media_ref, outgoing, NativeTransport};
 
 /// How long a pairing request waits for WhatsApp to issue a QR code.
 const QR_WAIT: Duration = Duration::from_secs(15);
@@ -77,8 +81,9 @@ impl InboundDurabilityHook for StoreBeforeAck {
                 chat_id: item.info.source.chat.to_string(),
                 from_me: item.info.source.is_from_me,
                 push_name: Some(item.info.push_name.to_string()).filter(|name| !name.is_empty()),
-                text: item.message.text_content().map(ToOwned::to_owned),
+                text: text(&item.message),
                 timestamp: Some(item.info.timestamp.as_secs()),
+                content: content(&item.message, &item.info.source.sender),
             })
             .collect();
         if let Some(sink) = self.sink.get() {
@@ -352,6 +357,139 @@ async fn upload(client: &Client, media: &Media) -> Result<wa::Message, EngineErr
     })
 }
 
+/// What it takes to download a file later: where it is, the key that decrypts
+/// it, and who to ask for it again once WhatsApp has deleted its copy.
+#[derive(Serialize, Deserialize)]
+struct FileRef {
+    path: String,
+    key: String,
+    sha256: String,
+    enc_sha256: String,
+    size: u64,
+    sender: String,
+}
+
+/// A caption counts as the text of a message.
+fn text(message: &wa::Message) -> Option<String> {
+    let text = message.text_content().or_else(|| message.get_caption());
+    text.map(ToOwned::to_owned)
+}
+
+fn content(message: &wa::Message, sender: &Jid) -> Content {
+    let view_once = message.is_view_once();
+    let base = message.get_base_message();
+    macro_rules! file {
+        ($file:expr, $kind:expr, $name:expr) => {{
+            let file = $file;
+            // Without all of these WhatsApp will not hand the file over.
+            let media_ref = (|| {
+                Some(FileRef {
+                    path: file.direct_path.clone()?,
+                    key: STANDARD.encode(file.media_key.as_ref()?),
+                    sha256: STANDARD.encode(file.file_sha256.as_ref()?),
+                    enc_sha256: STANDARD.encode(file.file_enc_sha256.as_ref()?),
+                    size: file.file_length?,
+                    sender: sender.to_string(),
+                })
+            })();
+            let media_ref = media_ref.filter(|_| !view_once);
+            let media = MediaInfo::new(file.mimetype.clone(), file.file_length, $name, view_once);
+            return Content {
+                kind: Some($kind.to_string()),
+                media: Some(media),
+                media_ref: media_ref.and_then(|file| serde_json::to_string(&file).ok()),
+            };
+        }};
+    }
+    if let Some(image) = base.image_message.as_option() {
+        file!(image, "image", None);
+    }
+    let video = base.video_message.as_option();
+    if let Some(video) = video.or(base.ptv_message.as_option()) {
+        file!(video, "video", None);
+    }
+    if let Some(audio) = base.audio_message.as_option() {
+        let voice = audio.ptt == Some(true);
+        file!(audio, if voice { "voice" } else { "audio" }, None);
+    }
+    if let Some(document) = base.document_message.as_option() {
+        let name = document.file_name.clone().or(document.title.clone());
+        file!(document, "document", name);
+    }
+    if let Some(sticker) = base.sticker_message.as_option() {
+        file!(sticker, "sticker", None);
+    }
+    let location = base.location_message.as_option().is_some()
+        || base.live_location_message.as_option().is_some();
+    let contact = base.contact_message.as_option().is_some()
+        || base.contacts_array_message.as_option().is_some();
+    let polls = [
+        &base.poll_creation_message,
+        &base.poll_creation_message_v2,
+        &base.poll_creation_message_v3,
+    ];
+    let kind = if message.text_content().is_some() {
+        "text"
+    } else if location {
+        "location"
+    } else if contact {
+        "contact"
+    } else if polls.iter().any(|poll| poll.as_option().is_some()) {
+        "poll"
+    } else if base.reaction_message.as_option().is_some() {
+        "reaction"
+    } else {
+        "other"
+    };
+    Content {
+        kind: Some(kind.to_string()),
+        ..Content::default()
+    }
+}
+
+async fn download(client: &Client, request: &MediaRequest) -> Result<Vec<u8>, EngineError> {
+    let raw = request.media_ref.as_deref().ok_or_else(no_media_ref)?;
+    let file: FileRef = serde_json::from_str(raw).map_err(|_| no_media_ref())?;
+    let bytes = |text: &str| STANDARD.decode(text).map_err(|_| no_media_ref());
+    let (key, sha256) = (bytes(&file.key)?, bytes(&file.sha256)?);
+    let kind = match request.kind.as_str() {
+        "image" => MediaType::Image,
+        "video" => MediaType::Video,
+        "audio" | "voice" => MediaType::Audio,
+        "sticker" => MediaType::Sticker,
+        _ => MediaType::Document,
+    };
+    let limit = MAX_MEDIA_BYTES as u64;
+    // Encryption adds a little.
+    let limits = DownloadLimits::new(limit + 1024, limit);
+    let enc_sha256 = bytes(&file.enc_sha256)?;
+    let stored = DownloadParams::encrypted(&file.path, &key, &sha256, &enc_sha256, file.size, kind)
+        .map_err(refused)?;
+    match client.download(&stored, limits).await {
+        Err(ClientDownloadError::ReferenceRejected(_)) => {}
+        done => return done.map_err(refused),
+    }
+    // WhatsApp keeps a file for some weeks. After that the phone that has it
+    // can upload it again.
+    let chat = parse_jid(&request.chat_id)?;
+    let sender = parse_jid(&file.sender)?;
+    let author = request.chat_id.ends_with("@g.us").then_some(&sender);
+    let id = MessageId::try_from(request.message_id.clone()).map_err(refused)?;
+    let again = MediaReuploadRequest {
+        target: MessageRef::new(&chat, id, author, request.from_me).map_err(refused)?,
+        media_key: key.as_slice().try_into().map_err(|_| no_media_ref())?,
+    };
+    let answer = client.media_reupload().request(&again).await;
+    let MediaRetryResult::Success { direct_path, .. } = answer.map_err(refused)? else {
+        return Err(refused(
+            "the file has expired and the phone no longer has it",
+        ));
+    };
+    let fresh = DownloadParams::reupload(direct_path, &key, &sha256, file.size, kind);
+    let fresh = client.download(&fresh.map_err(refused)?, limits).await;
+    fresh.map_err(refused)
+}
+
 async fn stop(session: LiveSession) {
     let report = session.handle.shutdown().await;
     tracing::debug!(?report, "native session stopped");
@@ -519,6 +657,15 @@ impl NativeTransport for LiveTransport {
         Ok(groups.collect())
     }
 
+    async fn fetch_media(
+        &self,
+        instance_name: &str,
+        request: &MediaRequest,
+    ) -> Result<Vec<u8>, EngineError> {
+        let client = self.paired_client(instance_name).await?;
+        download(&client, request).await
+    }
+
     async fn pairing_qr(&self, instance_name: &str) -> Result<PairingQr, EngineError> {
         self.reset_if_logged_out(instance_name).await?;
         let (client, mut qr) = self
@@ -624,5 +771,70 @@ impl NativeTransport for LiveTransport {
         if let Ok(cache) = self.cache(instance_name).await {
             cache.lock().await.push(message);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn photo() -> wa::message::ImageMessage {
+        let mut image = wa::message::ImageMessage::default();
+        image.mimetype = Some("image/jpeg".into());
+        image.caption = Some("the receipt".into());
+        image.file_length = Some(5);
+        image.direct_path = Some("/v/t62/x".into());
+        image.media_key = Some(vec![1; 32]);
+        image.file_sha256 = Some(vec![2; 32]);
+        image.file_enc_sha256 = Some(vec![3; 32]);
+        image
+    }
+
+    fn read(image: wa::message::ImageMessage) -> (Option<String>, Content) {
+        let mut message = wa::Message::default();
+        message.image_message = MessageField::some(image);
+        let sender = "2348010000001@s.whatsapp.net".parse().unwrap();
+        (text(&message), content(&message, &sender))
+    }
+
+    #[test]
+    fn a_photo_keeps_its_caption_and_what_it_takes_to_download_it() {
+        let (text, content) = read(photo());
+        assert_eq!(text.as_deref(), Some("the receipt"));
+        assert_eq!(content.kind.as_deref(), Some("image"));
+        let media = content.media.unwrap();
+        assert_eq!(media.mimetype.as_deref(), Some("image/jpeg"));
+        assert_eq!(media.size, Some(5));
+
+        let file: FileRef = serde_json::from_str(&content.media_ref.unwrap()).unwrap();
+        let bytes = |text: &str| STANDARD.decode(text).unwrap();
+        let (key, sha, enc) = (
+            bytes(&file.key),
+            bytes(&file.sha256),
+            bytes(&file.enc_sha256),
+        );
+        assert_eq!((key[0], sha[0], enc[0]), (1, 2, 3));
+        DownloadParams::encrypted(&file.path, &key, &sha, &enc, file.size, MediaType::Image)
+            .expect("the library accepts what was kept");
+    }
+
+    #[test]
+    fn nothing_is_kept_to_open_a_view_once_photo() {
+        let mut image = photo();
+        image.view_once = Some(true);
+        let (_, content) = read(image);
+        assert!(content.media.unwrap().view_once);
+        assert_eq!(content.media_ref, None);
+    }
+
+    #[test]
+    fn a_message_without_a_file_still_says_what_it_is() {
+        let sender = "2348010000001@s.whatsapp.net".parse().unwrap();
+        let kind = |message: &wa::Message| content(message, &sender).kind.unwrap();
+        assert_eq!(kind(&wa::Message::text("hi".to_string())), "text");
+        let mut place = wa::Message::default();
+        place.location_message = MessageField::some(wa::message::LocationMessage::default());
+        assert_eq!(kind(&place), "location");
+        assert_eq!(kind(&wa::Message::default()), "other");
     }
 }

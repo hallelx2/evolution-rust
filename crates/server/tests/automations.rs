@@ -111,6 +111,7 @@ impl Fixture {
             from_me,
             push_name: Some("Ada".into()),
             text: Some(text.into()),
+            content: Default::default(),
             message_timestamp: Some(sent),
             payload: Value::Null,
             payload_json: None,

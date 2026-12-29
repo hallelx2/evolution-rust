@@ -28,6 +28,7 @@ impl InboundSink for StoreSink {
                 from_me: event.from_me,
                 push_name: event.push_name.clone(),
                 text: event.text.clone(),
+                content: event.content.clone(),
                 message_timestamp: event.timestamp,
                 payload: json!({ "source": "whatsapp-rust" }),
                 payload_json: None,

@@ -2,8 +2,8 @@
 //! `MockEngine`, `EvolutionAdapter` (wiremock), and `WhatsappRustEngine`.
 
 use evolution_core::{
-    Chat, EngineError, EvolutionAdapter, Message, MessageKey, MockEngine, Outgoing, Presence,
-    SendTextRequest, WhatsAppEngine, WhatsappRustEngine,
+    Chat, EngineError, EvolutionAdapter, MediaRequest, Message, MessageKey, MockEngine, Outgoing,
+    Presence, SendTextRequest, WhatsAppEngine, WhatsappRustEngine,
 };
 use serde_json::json;
 use wiremock::matchers::{header, method, path, path_regex};
@@ -476,4 +476,28 @@ async fn engine_kind_parses_supported_names() {
         EngineKind::WhatsappRust
     );
     assert!(EngineKind::parse("cloud-api").is_err());
+}
+
+#[tokio::test]
+async fn evolution_adapter_fetches_a_file_by_message_id() {
+    let server = MockServer::start().await;
+    let route = format!("/chat/getBase64FromMediaMessage/{INSTANCE}");
+    Mock::given(method("POST"))
+        .and(path(route))
+        .and(wiremock::matchers::body_partial_json(
+            json!({ "message": { "key": { "id": "msg-1" } } }),
+        ))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "base64": "aGVsbG8=" })))
+        .mount(&server)
+        .await;
+    let engine = EvolutionAdapter::new(server.uri(), "test-key").unwrap();
+    let request = MediaRequest {
+        message_id: "msg-1".into(),
+        chat_id: CHAT_ID.into(),
+        from_me: false,
+        kind: "image".into(),
+        media_ref: None,
+    };
+    let file = engine.fetch_media(INSTANCE, &request).await.unwrap();
+    assert_eq!(file, b"hello");
 }

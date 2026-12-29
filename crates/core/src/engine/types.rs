@@ -2,6 +2,8 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use super::Content;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InstanceStatus {
     pub instance_name: String,
@@ -33,6 +35,7 @@ pub struct InboundEvent {
     pub push_name: Option<String>,
     pub text: Option<String>,
     pub timestamp: Option<i64>,
+    pub content: Content,
 }
 
 pub type SinkError = Box<dyn std::error::Error + Send + Sync>;

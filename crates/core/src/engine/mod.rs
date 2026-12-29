@@ -1,4 +1,5 @@
 mod evolution;
+mod incoming;
 mod mock;
 mod outgoing;
 mod types;
@@ -9,6 +10,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 pub use evolution::EvolutionAdapter;
+pub use incoming::{Content, MediaInfo, MediaRequest};
 pub use mock::MockEngine;
 pub use outgoing::{
     Group, Media, MediaKind, MessageKey, NumberCheck, Outgoing, Performed, Presence,
@@ -72,6 +74,14 @@ pub trait WhatsAppEngine: Send + Sync {
     }
     async fn list_groups(&self, _instance_name: &str) -> Result<Vec<Group>, EngineError> {
         Err(EngineError::Unsupported("groups"))
+    }
+    /// The file of a received message, at most [`MAX_MEDIA_BYTES`].
+    async fn fetch_media(
+        &self,
+        _instance_name: &str,
+        _request: &MediaRequest,
+    ) -> Result<Vec<u8>, EngineError> {
+        Err(EngineError::Unsupported("fetching files"))
     }
     async fn pairing_qr(&self, instance_name: &str) -> Result<PairingQr, EngineError> {
         let status = self.instance_status(instance_name).await?;
