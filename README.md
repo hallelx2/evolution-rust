@@ -830,8 +830,7 @@ its removal. Every action, and every reply held back, is in the audit log as
 | `POST` | `/api/bootstrap` | Empty-database init |
 
 Inbound handler behavior: authenticate the instance, ignore events other
-than `messages.upsert` / `messages_upsert`, parse the JSON with borrowed
-string fields, short-circuit duplicates from the in-memory ring when
+than `messages.upsert` / `messages_upsert`, parse the JSON, short-circuit duplicates from the in-memory ring when
 possible, insert unique `(instance_id, provider_message_id)` rows through
 the durable write coalescer, and queue one delivery per tenant subscription
 in the same transaction.
