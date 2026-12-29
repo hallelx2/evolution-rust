@@ -30,6 +30,8 @@ impl EvolutionAdapter {
         api_key: impl Into<String>,
     ) -> Result<Self, EngineError> {
         let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(30))
             .pool_idle_timeout(std::time::Duration::from_secs(90))
             .pool_max_idle_per_host(32)
             .tcp_keepalive(std::time::Duration::from_secs(30))
@@ -57,12 +59,9 @@ impl EvolutionAdapter {
             .headers(self.headers.clone())
             .send()
             .await
-            .map_err(|err| EngineError::Http(err.to_string()))?;
+            .map_err(request_error)?;
         let status = response.status();
-        let body = response
-            .bytes()
-            .await
-            .map_err(|err| EngineError::Http(err.to_string()))?;
+        let body = response.bytes().await.map_err(request_error)?;
         if !status.is_success() {
             return Err(EngineError::Status {
                 status: status.as_u16(),
@@ -75,6 +74,15 @@ impl EvolutionAdapter {
     async fn send(&self, request: reqwest::RequestBuilder) -> Result<Value, EngineError> {
         let body = self.send_bytes(request).await?;
         serde_json::from_slice(&body).map_err(|err| EngineError::Parse(err.to_string()))
+    }
+}
+
+/// Only a failed connection proves the request never left this process.
+fn request_error(err: reqwest::Error) -> EngineError {
+    if err.is_connect() || err.is_builder() {
+        EngineError::Http(err.to_string())
+    } else {
+        EngineError::Unconfirmed(err.to_string())
     }
 }
 

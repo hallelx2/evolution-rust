@@ -406,8 +406,8 @@ variation **≤ 0.08** on inter-arrival seconds pauses the instance
 hour count is **> 3.0 × baseline**.
 
 **One-way outbound ratio.** Each successful send increments
-`unreplied_outbound`. An inbound reply resets it to 0
-(`POST /api/instances/{id}/inbound-replies`). When unreplied outbound
+`unreplied_outbound`. An inbound reply resets it to 0,
+either from the webhook or through `POST /api/instances/{id}/inbound-replies`. When unreplied outbound
 reaches `max_unreplied_outbound` (default **50**), the instance pauses
 with reason `one-way outbound ratio exceeded`.
 
@@ -425,10 +425,19 @@ send errors trip the breaker at `WORKER_ERROR_SPIKE_THRESHOLD` (default
 **3**). An open breaker pauses the instance and any `sending` campaigns on
 it. Resume is rejected until `POST /api/instances/{id}/breaker/reset`.
 
-**Worker loop defaults:** poll every 500 ms, claim up to 25 jobs, reclaim
-claims older than 30 seconds. Jobs left in `sending` after a crash are
-marked failed (`worker restarted during send`) — at-most-once, not
-resent. Set `WORKER_DISABLED=1` to skip spawning the worker.
+**Worker loop defaults:** poll every 500 ms and take up to 25 due jobs per
+number. Each number sends in its own lane, so one that is slow, resting or
+hung never holds up another. Claims older than 30 seconds are reclaimed.
+Pause, breaker, parent state and opt-out are checked again in the statement
+that commits a job to `sending`, so a kill-switch during the typing delay
+stops the message and gives its daily cap back. Rests put the job back in the
+queue. Engine calls time out after 30 seconds. A send with no confirmation,
+or one left in `sending` after a crash, is marked failed and never repeated.
+Set `WORKER_DISABLED=1` to skip spawning the worker.
+
+**Schedules.** No job leaves before its campaign's `scheduled_at`. A step
+waits `delay_secs` after the previous step was actually sent, and steps never
+go out of order.
 
 Pattern, cadence, or velocity blocks pause that instance only and append
 `worker.pattern_pause`. Other numbers keep sending.

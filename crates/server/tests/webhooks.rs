@@ -417,3 +417,35 @@ async fn qr_pairing_is_scope_checked() {
     .await;
     assert!(status == StatusCode::FORBIDDEN || status == StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn customer_reply_resets_the_unanswered_counter() {
+    let fixture = seed().await;
+    let id = fixture.instance_a_id.parse().unwrap();
+    let scope = AuthScope::Tenant {
+        organization_id: fixture.store.list_instances_unscoped().await.unwrap()[0].organization_id,
+        tenant_id: fixture.tenant_a_id.parse().unwrap(),
+    };
+    let instance = fixture.store.get_instance(scope, id).await.unwrap();
+    fixture
+        .store
+        .ensure_instance_rate_limit(&instance, &evolution_core::RateLimitDefaults::default())
+        .await
+        .unwrap();
+    fixture.store.record_send_success(id).await.unwrap();
+    let headers = [("x-webhook-secret", fixture.secret_a.as_str())];
+
+    let mut own = upsert_payload("msg-own", "sent from the phone");
+    own["data"]["key"]["fromMe"] = json!(true);
+    post_webhook(&fixture.app, &fixture.instance_a_id, &headers, &own).await;
+    let limit = fixture.store.get_instance_rate_limit(id).await.unwrap();
+    assert_eq!(
+        limit.unreplied_outbound, 1,
+        "our own message is not a reply"
+    );
+
+    let reply = upsert_payload("msg-reply", "yes please");
+    post_webhook(&fixture.app, &fixture.instance_a_id, &headers, &reply).await;
+    let limit = fixture.store.get_instance_rate_limit(id).await.unwrap();
+    assert_eq!(limit.unreplied_outbound, 0);
+}

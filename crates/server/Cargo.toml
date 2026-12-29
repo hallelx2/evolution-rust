@@ -38,6 +38,7 @@ default = []
 native-whatsapp-rust = ["evolution-core/native-whatsapp-rust"]
 
 [dev-dependencies]
+async-trait.workspace = true
 hex.workspace = true
 hmac.workspace = true
 http-body-util.workspace = true
