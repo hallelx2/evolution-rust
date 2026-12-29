@@ -929,7 +929,9 @@ function ApprovalsView() {
   async function reload() {
     const rows = await api.approvals();
     setItems(rows);
-    setSelected((current) => current || rows[0]?.id || "");
+    setSelected((current) =>
+      rows.some((row) => row.id === current) ? current : (rows[0]?.id ?? ""),
+    );
   }
 
   useEffect(() => {
@@ -1011,32 +1013,48 @@ function ApprovalsView() {
                     <p className="text-xs">Cooldown: {detail.risk.cooldown ? "yes" : "no"}</p>
                   </div>
                 ) : null}
-                <input
-                  value={note}
-                  onChange={(event) => setNote(event.target.value)}
-                  className="input w-full border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-sm"
-                  placeholder="Edit note"
-                />
-                <div className="flex gap-2">
-                  <button
-                    className="btn bg-[var(--accent)] px-3 py-1.5 text-sm font-semibold text-[var(--accent-ink)]"
-                    onClick={() => decide("approve")}
-                  >
-                    Approve
-                  </button>
-                  <button
-                    className="btn border border-[var(--line)] px-3 py-1.5 text-sm"
-                    onClick={() => decide("edit")}
-                  >
-                    Request edit
-                  </button>
-                  <button
-                    className="btn border border-[var(--red)] px-3 py-1.5 text-sm text-[var(--red)]"
-                    onClick={() => decide("reject")}
-                  >
-                    Reject
-                  </button>
-                </div>
+                {detail.status === "failed" ? (
+                  <>
+                    <p className="text-sm text-[var(--red)]">
+                      Approved but not sent: {detail.error ?? "unknown reason"}
+                    </p>
+                    <button
+                      className="btn border border-[var(--line)] px-3 py-1.5 text-sm"
+                      onClick={() => decide("reject")}
+                    >
+                      Dismiss
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <input
+                      value={note}
+                      onChange={(event) => setNote(event.target.value)}
+                      className="input w-full border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-sm"
+                      placeholder="Edit note"
+                    />
+                    <div className="flex gap-2">
+                      <button
+                        className="btn bg-[var(--accent)] px-3 py-1.5 text-sm font-semibold text-[var(--accent-ink)]"
+                        onClick={() => decide("approve")}
+                      >
+                        Approve
+                      </button>
+                      <button
+                        className="btn border border-[var(--line)] px-3 py-1.5 text-sm"
+                        onClick={() => decide("edit")}
+                      >
+                        Request edit
+                      </button>
+                      <button
+                        className="btn border border-[var(--red)] px-3 py-1.5 text-sm text-[var(--red)]"
+                        onClick={() => decide("reject")}
+                      >
+                        Reject
+                      </button>
+                    </div>
+                  </>
+                )}
               </>
             ) : (
               <p className="text-sm text-[var(--text-3)]">Select an item.</p>

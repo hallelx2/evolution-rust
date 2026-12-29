@@ -105,7 +105,7 @@ Request flow:
    and are authenticated with the per-instance webhook secret. Duplicate
    `provider_message_id` values can short-circuit from the in-memory ring
    before a second SQLite insert.
-5. Approved campaign and calendar jobs are claimed by the in-process outbound
+5. Approved replies, campaigns and calendar jobs are claimed by the in-process outbound
    worker, paced, and sent through `WhatsAppEngine`.
 
 ### Workspace map
@@ -232,13 +232,21 @@ is no HTTP route that flips that flag; tests set it through the store.
 
 The Approvals view unifies three queues:
 
-- staged sends in `draft`
+- staged sends in `draft`, and approved ones that could not be sent, with
+  the reason
 - campaigns still in `draft` with `submitted_for_approval = 1`
 - calendar slots in `drafted`
 
 Operators can approve, reject, or request an edit
 (`POST /api/approvals/{id}/approve|reject|request-edit`). Request-edit
 moves a staged send to `needs_edit` and stores the note.
+
+Approving a staged reply queues it for the outbound worker, once, and it is
+sent word for word. It passes the same pause, breaker, quiet hours, opt-out,
+daily cap and pacing checks as a campaign, and goes ahead of campaigns. The
+recipient cooldown (24 hours by default) applies only while the person has
+not written back since your last message. Replies approved before
+migration 13 are not sent on upgrade.
 
 MCP is JSON-RPC 2.0 over `POST /mcp` (and `POST /mcp/`). `GET /mcp` returns
 405. Protocol version is `2026-07-28`. Server name is `evolution-rust`,

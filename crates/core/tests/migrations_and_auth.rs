@@ -36,6 +36,7 @@ async fn fresh_sqlite_applies_timestamped_migrations_in_order() {
             20261229000010,
             20261229000011,
             20261229000012,
+            20261229000013,
         ]
     );
 
@@ -188,4 +189,74 @@ async fn an_opt_out_holds_however_the_number_was_written() {
         let found = store.recipient_is_opted_out(tenant.id, recipient).await;
         assert_eq!(found.unwrap(), opted_out, "{recipient}");
     }
+}
+
+/// Old databases hold jobs, and replies approved when approving sent nothing.
+#[tokio::test]
+async fn upgrading_keeps_jobs_and_does_not_send_old_approvals() {
+    let store = Store::connect_memory().await.unwrap();
+    let org = store.insert_organization("Org").await.unwrap();
+    let tenant = store.insert_tenant(org.id, "Tenant").await.unwrap();
+    let line = store.insert_instance(org.id, tenant.id, "a", "a").await;
+    let line = line.unwrap();
+    let scope = AuthScope::Tenant {
+        organization_id: org.id,
+        tenant_id: tenant.id,
+    };
+    // Back to the tables as they were.
+    let mut one = store.pool().acquire().await.unwrap();
+    sqlx::raw_sql("DROP TABLE outbound_jobs; DROP TABLE staged_sends;")
+        .execute(&mut *one)
+        .await
+        .unwrap();
+    let fleet = include_str!("../migrations/20261226000006_fleet_ui_controls.sql");
+    let outreach = include_str!("../migrations/20261226000003_outreach_calendar.sql");
+    let due = include_str!("../migrations/20261229000007_outbound_due.sql");
+    for (source, table) in [
+        (fleet, "CREATE TABLE staged_sends_new"),
+        (outreach, "CREATE TABLE outbound_jobs"),
+    ] {
+        let from = source.find(table).unwrap();
+        let sql = &source[from..=from + source[from..].find(");").unwrap() + 1];
+        sqlx::raw_sql(sql).execute(&mut *one).await.unwrap();
+    }
+    let seed = format!(
+        "ALTER TABLE staged_sends_new RENAME TO staged_sends;
+         ALTER TABLE outbound_jobs ADD COLUMN not_before TEXT;
+         ALTER TABLE outbound_jobs ADD COLUMN step_index INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE outbound_jobs ADD COLUMN delay_secs INTEGER NOT NULL DEFAULT 0;
+         INSERT INTO campaigns (id, organization_id, tenant_id, instance_id, name, status,
+             created_at, updated_at)
+         VALUES ('{id}', '{org}', '{tenant}', '{line}', 'c', 'sending', '{at}', '{at}');
+         INSERT INTO outbound_jobs (id, organization_id, tenant_id, instance_id, campaign_id,
+             step_id, recipient, body, idempotency_key, status, created_at, updated_at, step_index)
+         VALUES ('{id}', '{org}', '{tenant}', '{line}', '{id}', 's', '234801', 'hi', 'k',
+             'pending', '{at}', '{at}', 2);
+         INSERT INTO staged_sends (id, organization_id, tenant_id, instance_id, to_jid, body,
+             status, created_by_token_id, created_at, updated_at)
+         VALUES ('{id}', '{org}', '{tenant}', '{line}', '234802', 'old', 'approved', '{id}',
+             '{at}', '{at}');",
+        id = line.id,
+        org = org.id,
+        tenant = tenant.id,
+        line = line.id,
+        at = "2026-01-01T00:00:00+00:00",
+    );
+    assert!(
+        due.contains("delay_secs INTEGER"),
+        "the columns added above"
+    );
+    sqlx::raw_sql(&seed).execute(&mut *one).await.unwrap();
+    let migration = include_str!("../migrations/20261229000013_staged_send_jobs.sql");
+    sqlx::raw_sql(migration).execute(&mut *one).await.unwrap();
+    drop(one);
+
+    let kept = store.list_staged_sends(scope, None).await.unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].body, "old");
+    let jobs = store.list_claimable_jobs(10, chrono::Utc::now()).await;
+    let jobs = jobs.unwrap();
+    assert_eq!(jobs.len(), 1, "only the campaign's own job");
+    assert_eq!(jobs[0].recipient, "234801");
+    assert!(jobs[0].campaign_id.is_some());
 }

@@ -6,7 +6,8 @@ use axum::{Json, Router};
 use chrono::{Duration, Utc};
 use evolution_core::{
     coefficient_of_variation, in_quiet_hours_tz, jaccard_similarity, render_spintax, AuthContext,
-    CalendarSlotId, CampaignId, CoreError, RateLimitDefaults, StagedSendId, StagedSendStatus,
+    CalendarSlotId, CampaignId, CoreError, RateLimitDefaults, StagedSend, StagedSendId,
+    StagedSendStatus,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -41,20 +42,13 @@ pub struct ApprovalItem {
     pub instance_id: Option<String>,
     pub body: Option<String>,
     pub to_jid: Option<String>,
+    /// Why an approved reply was not sent.
+    pub error: Option<String>,
 }
 
-async fn list_approvals(
-    State(state): State<AppState>,
-    auth: AuthContext,
-) -> ApiResult<Json<Vec<ApprovalItem>>> {
-    let mut items = Vec::new();
-
-    for staged in state
-        .store
-        .list_staged_sends(auth.scope, Some(StagedSendStatus::Draft))
-        .await?
-    {
-        items.push(ApprovalItem {
+impl From<StagedSend> for ApprovalItem {
+    fn from(staged: StagedSend) -> Self {
+        Self {
             id: staged.id.to_string(),
             kind: "staged_send",
             status: staged.status.as_str().to_string(),
@@ -64,7 +58,21 @@ async fn list_approvals(
             instance_id: Some(staged.instance_id.to_string()),
             body: Some(staged.body),
             to_jid: Some(staged.to_jid),
-        });
+            error: staged.error,
+        }
+    }
+}
+
+async fn list_approvals(
+    State(state): State<AppState>,
+    auth: AuthContext,
+) -> ApiResult<Json<Vec<ApprovalItem>>> {
+    let mut items = Vec::new();
+
+    // Failed ones stay until someone has seen why and cleared them.
+    for status in [StagedSendStatus::Draft, StagedSendStatus::Failed] {
+        let staged = state.store.list_staged_sends(auth.scope, Some(status));
+        items.extend(staged.await?.into_iter().map(ApprovalItem::from));
     }
 
     for campaign in state.store.list_campaigns(auth.scope, None).await? {
@@ -79,6 +87,7 @@ async fn list_approvals(
                 instance_id: Some(campaign.instance_id.to_string()),
                 body: None,
                 to_jid: None,
+                error: None,
             });
         }
     }
@@ -99,6 +108,7 @@ async fn list_approvals(
                 instance_id: Some(slot.instance_id.to_string()),
                 body: slot.body.clone(),
                 to_jid: Some(slot.recipient.clone()),
+                error: None,
             });
         }
     }
@@ -144,15 +154,17 @@ async fn decide(
         .await
     {
         Ok(staged) => {
-            let next = if approve {
-                StagedSendStatus::Approved
+            let updated = if approve {
+                state
+                    .store
+                    .approve_staged_send(auth.scope, staged.id)
+                    .await?
             } else {
-                StagedSendStatus::Rejected
+                state
+                    .store
+                    .reject_staged_send(auth.scope, staged.id)
+                    .await?
             };
-            let updated = state
-                .store
-                .set_staged_send_status(auth.scope, staged.id, StagedSendStatus::Draft, next)
-                .await?;
             audit(
                 state,
                 auth,
@@ -166,17 +178,7 @@ async fn decide(
                 updated.tenant_id,
             )
             .await?;
-            return Ok(Json(ApprovalItem {
-                id: updated.id.to_string(),
-                kind: "staged_send",
-                status: updated.status.as_str().to_string(),
-                preview: format!("{} → {}", updated.to_jid, updated.body),
-                tenant_id: updated.tenant_id.to_string(),
-                created_at: updated.created_at.to_rfc3339(),
-                instance_id: Some(updated.instance_id.to_string()),
-                body: Some(updated.body),
-                to_jid: Some(updated.to_jid),
-            }));
+            return Ok(Json(updated.into()));
         }
         Err(CoreError::NotFound) => {}
         Err(err) => return Err(err.into()),
@@ -216,6 +218,7 @@ async fn decide(
                 instance_id: Some(updated.instance_id.to_string()),
                 body: None,
                 to_jid: None,
+                error: None,
             }));
         }
         Err(CoreError::NotFound) => {}
@@ -256,6 +259,7 @@ async fn decide(
                 instance_id: Some(updated.instance_id.to_string()),
                 body: updated.body,
                 to_jid: Some(updated.recipient),
+                error: None,
             }));
         }
         Err(CoreError::NotFound) => {}
@@ -301,17 +305,7 @@ async fn request_edit_approval(
                 updated.tenant_id,
             )
             .await?;
-            return Ok(Json(ApprovalItem {
-                id: updated.id.to_string(),
-                kind: "staged_send",
-                status: updated.status.as_str().to_string(),
-                preview: format!("{} → {}", updated.to_jid, updated.body),
-                tenant_id: updated.tenant_id.to_string(),
-                created_at: updated.created_at.to_rfc3339(),
-                instance_id: Some(updated.instance_id.to_string()),
-                body: Some(updated.body),
-                to_jid: Some(updated.to_jid),
-            }));
+            return Ok(Json(updated.into()));
         }
         Err(CoreError::NotFound) => {}
         Err(err) => return Err(err.into()),
@@ -346,6 +340,7 @@ async fn request_edit_approval(
                 instance_id: Some(updated.instance_id.to_string()),
                 body: None,
                 to_jid: None,
+                error: None,
             }));
         }
         Err(CoreError::NotFound) => {}
@@ -381,6 +376,7 @@ async fn request_edit_approval(
                 instance_id: Some(updated.instance_id.to_string()),
                 body: updated.body,
                 to_jid: Some(updated.recipient),
+                error: None,
             }));
         }
         Err(CoreError::NotFound) => {}
@@ -425,7 +421,8 @@ async fn get_approval_detail(
     let mut variants = Vec::new();
     let mut spintax_preview = None;
     if let Some(template) = body.as_deref() {
-        if template.contains('{') {
+        // Staged replies are sent word for word.
+        if item.kind != "staged_send" && template.contains('{') {
             spintax_preview = Some(render_spintax(template, &item.id));
             for seed in 0..3 {
                 variants.push(render_spintax(template, &format!("{}:{seed}", item.id)));

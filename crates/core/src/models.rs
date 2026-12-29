@@ -218,6 +218,8 @@ pub enum StagedSendStatus {
     Approved,
     Rejected,
     Sent,
+    /// Approved, but it could not be sent. `StagedSend::error` says why.
+    Failed,
 }
 
 impl StagedSendStatus {
@@ -228,6 +230,7 @@ impl StagedSendStatus {
             Self::Approved => "approved",
             Self::Rejected => "rejected",
             Self::Sent => "sent",
+            Self::Failed => "failed",
         }
     }
 
@@ -238,6 +241,7 @@ impl StagedSendStatus {
             "approved" => Some(Self::Approved),
             "rejected" => Some(Self::Rejected),
             "sent" => Some(Self::Sent),
+            "failed" => Some(Self::Failed),
             _ => None,
         }
     }
@@ -256,4 +260,5 @@ pub struct StagedSend {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub edit_note: Option<String>,
+    pub error: Option<String>,
 }
