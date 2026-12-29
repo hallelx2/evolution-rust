@@ -107,7 +107,8 @@ struct FleetOverview {
     paused: i64,
     tripped: i64,
     sent_today: i64,
-    warmup_cap_total: i64,
+    /// `None` when at least one number has no limit today.
+    warmup_cap_total: Option<i64>,
     open_breakers: i64,
     awaiting_approvals: i64,
     instances: Vec<FleetInstanceRow>,
@@ -117,10 +118,10 @@ struct FleetOverview {
 struct FleetInstanceRow {
     instance: WhatsAppInstance,
     health: String,
-    warmup_day: i64,
-    warmup_tier: String,
-    daily_cap: i64,
-    effective_cap: i64,
+    warmup_day: Option<i64>,
+    warmup_tier: Option<String>,
+    daily_cap: Option<i64>,
+    effective_cap: Option<i64>,
     sent_today: i64,
     paused: bool,
     circuit_open: bool,
@@ -142,7 +143,7 @@ async fn fleet_overview(
     let mut paused = 0;
     let mut tripped = 0;
     let mut sent_today = 0;
-    let mut warmup_cap_total = 0;
+    let mut warmup_cap_total = Some(0);
     let mut open_breakers = 0;
 
     for instance in instances {
@@ -167,7 +168,7 @@ async fn fleet_overview(
         if limit.circuit_open {
             open_breakers += 1;
         }
-        let day = warmup_day(limit.warmup_started_at, now);
+        let day = limit.warmup_started_at.map(|start| warmup_day(start, now));
         let effective = warmup_daily_cap(limit.warmup_started_at, now, limit.daily_cap);
         let sent = if limit.sent_on_date.as_deref() == Some(&utc_today(now)) {
             limit.sent_count
@@ -175,13 +176,13 @@ async fn fleet_overview(
             0
         };
         sent_today += sent;
-        warmup_cap_total += effective;
+        warmup_cap_total = warmup_cap_total.zip(effective).map(|(sum, cap)| sum + cap);
         let heartbeat = state.store.heartbeat_hours(instance.id, now).await?;
         rows.push(FleetInstanceRow {
             instance,
             health,
             warmup_day: day,
-            warmup_tier: warmup_tier(day),
+            warmup_tier: day.map(warmup_tier),
             daily_cap: limit.daily_cap,
             effective_cap: effective,
             sent_today: sent,
@@ -406,9 +407,22 @@ async fn reset_breaker(
     Ok(Json(limit))
 }
 
+/// Tells a setting left out (`None`, keep it) from one sent as `null`
+/// (`Some(None)`, remove it).
+pub(crate) fn null_is_a_value<'de, D, T>(input: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::deserialize(input).map(Some)
+}
+
 #[derive(Deserialize)]
 pub(crate) struct PatchRateLimitBody {
-    daily_cap: Option<i64>,
+    #[serde(default, deserialize_with = "null_is_a_value")]
+    daily_cap: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "null_is_a_value")]
+    warmup_started_at: Option<Option<chrono::DateTime<Utc>>>,
     quiet_hours_start: Option<i64>,
     quiet_hours_end: Option<i64>,
     timezone: Option<String>,
@@ -432,6 +446,7 @@ pub(crate) async fn patch_rate_limits(
         .patch_instance_rate_limits(
             instance.id,
             body.daily_cap,
+            body.warmup_started_at,
             body.quiet_hours_start,
             body.quiet_hours_end,
             body.timezone.as_deref(),
@@ -445,6 +460,7 @@ pub(crate) async fn patch_rate_limits(
         serde_json::json!({
             "instance_id": instance.id,
             "daily_cap": limit.daily_cap,
+            "warmup_started_at": limit.warmup_started_at,
             "quiet_hours_start": limit.quiet_hours_start,
             "quiet_hours_end": limit.quiet_hours_end,
             "timezone": limit.timezone
@@ -576,7 +592,7 @@ async fn recipient_state(
     }))
 }
 
-fn require_admin(auth: &AuthContext) -> ApiResult<()> {
+pub(crate) fn require_admin(auth: &AuthContext) -> ApiResult<()> {
     if auth.scope.can_administer() {
         Ok(())
     } else {

@@ -166,10 +166,12 @@ pub struct InstanceRateLimit {
     pub instance_id: InstanceId,
     pub organization_id: OrganizationId,
     pub tenant_id: TenantId,
-    pub daily_cap: i64,
+    /// Most sends a day. `None` means the owner set no limit.
+    pub daily_cap: Option<i64>,
     pub sent_on_date: Option<String>,
     pub sent_count: i64,
-    pub warmup_started_at: DateTime<Utc>,
+    /// First day of the warm-up. `None` means the owner did not ask for one.
+    pub warmup_started_at: Option<DateTime<Utc>>,
     pub circuit_open: bool,
     pub circuit_reason: Option<String>,
     pub consecutive_errors: i64,
@@ -199,7 +201,7 @@ pub struct RecipientSuppression {
 
 #[derive(Debug, Clone)]
 pub struct RateLimitDefaults {
-    pub daily_cap: i64,
+    pub daily_cap: Option<i64>,
     pub min_recipient_cooldown_secs: i64,
     pub max_unreplied_outbound: i64,
     pub quiet_hours_start: Option<i64>,
@@ -211,7 +213,7 @@ pub struct RateLimitDefaults {
 impl Default for RateLimitDefaults {
     fn default() -> Self {
         Self {
-            daily_cap: 200,
+            daily_cap: None,
             min_recipient_cooldown_secs: 86_400,
             max_unreplied_outbound: 50,
             quiet_hours_start: None,
@@ -220,6 +222,15 @@ impl Default for RateLimitDefaults {
             jitter_ms_max: 1_500,
         }
     }
+}
+
+fn check_daily_cap(daily_cap: Option<i64>) -> Result<()> {
+    if daily_cap.is_some_and(|cap| cap <= 0) {
+        return Err(CoreError::Invalid(
+            "daily_cap must be positive, or null for no limit".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Deterministic idempotency key: `tenant_id + recipient + step_id`.
@@ -233,20 +244,26 @@ pub fn warmup_day(started_at: DateTime<Utc>, now: DateTime<Utc>) -> i64 {
     days.max(0) + 1
 }
 
-/// Gradual warm-up ramp. The configured `daily_cap` is the ceiling.
+/// Most sends allowed today, or `None` for no limit. Both settings are the
+/// owner's choice, and the lower one wins.
 ///
+/// Warm-up, when it is on:
 /// - days 1–3: 15/day
 /// - days 4–7: 40/day
 /// - days 8–14: 80/day
-/// - day 15+: configured `daily_cap`
-pub fn warmup_daily_cap(started_at: DateTime<Utc>, now: DateTime<Utc>, daily_cap: i64) -> i64 {
-    let ramp = match warmup_day(started_at, now) {
-        1..=3 => 15,
-        4..=7 => 40,
-        8..=14 => 80,
-        _ => daily_cap,
-    };
-    ramp.min(daily_cap)
+/// - day 15+: only `daily_cap`
+pub fn warmup_daily_cap(
+    started_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    daily_cap: Option<i64>,
+) -> Option<i64> {
+    let ramp = started_at.and_then(|start| match warmup_day(start, now) {
+        1..=3 => Some(15),
+        4..=7 => Some(40),
+        8..=14 => Some(80),
+        _ => None,
+    });
+    ramp.into_iter().chain(daily_cap).min()
 }
 
 pub fn in_quiet_hours(now: DateTime<Utc>, start: Option<i64>, end: Option<i64>) -> bool {
@@ -1364,16 +1381,15 @@ impl Store {
         sqlx::query(
             "INSERT OR IGNORE INTO instance_rate_limits
              (instance_id, organization_id, tenant_id, daily_cap, sent_on_date, sent_count,
-              warmup_started_at, circuit_open, consecutive_errors, unreplied_outbound, paused,
+              circuit_open, consecutive_errors, unreplied_outbound, paused,
               min_recipient_cooldown_secs, max_unreplied_outbound, quiet_hours_start,
               quiet_hours_end, jitter_ms_min, jitter_ms_max, updated_at)
-             VALUES (?, ?, ?, ?, NULL, 0, ?, 0, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, NULL, 0, 0, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(instance.id.to_string())
         .bind(instance.organization_id.to_string())
         .bind(instance.tenant_id.to_string())
         .bind(defaults.daily_cap)
-        .bind(now.to_rfc3339())
         .bind(defaults.min_recipient_cooldown_secs)
         .bind(defaults.max_unreplied_outbound)
         .bind(defaults.quiet_hours_start)
@@ -1437,14 +1453,14 @@ impl Store {
         })
     }
 
+    /// Replaces every setting. `None` for the warm-up turns it off.
     pub async fn configure_instance_rate_limit(
         &self,
         instance_id: InstanceId,
         defaults: &RateLimitDefaults,
         warmup_started_at: Option<DateTime<Utc>>,
     ) -> Result<InstanceRateLimit> {
-        let current = self.get_instance_rate_limit(instance_id).await?;
-        let warmup = warmup_started_at.unwrap_or(current.warmup_started_at);
+        check_daily_cap(defaults.daily_cap)?;
         sqlx::query(
             "UPDATE instance_rate_limits
              SET daily_cap = ?, min_recipient_cooldown_secs = ?, max_unreplied_outbound = ?,
@@ -1459,7 +1475,7 @@ impl Store {
         .bind(defaults.quiet_hours_end)
         .bind(defaults.jitter_ms_min)
         .bind(defaults.jitter_ms_max)
-        .bind(warmup.to_rfc3339())
+        .bind(warmup_started_at.map(|at| at.to_rfc3339()))
         .bind(Utc::now().to_rfc3339())
         .bind(instance_id.to_string())
         .execute(self.pool())
@@ -1467,7 +1483,7 @@ impl Store {
         self.get_instance_rate_limit(instance_id).await
     }
 
-    pub fn effective_daily_cap(limit: &InstanceRateLimit, now: DateTime<Utc>) -> i64 {
+    pub fn effective_daily_cap(limit: &InstanceRateLimit, now: DateTime<Utc>) -> Option<i64> {
         warmup_daily_cap(limit.warmup_started_at, now, limit.daily_cap)
     }
 
@@ -1496,7 +1512,8 @@ impl Store {
         let result = sqlx::query(
             "UPDATE instance_rate_limits
              SET sent_count = sent_count + 1, sent_on_date = ?, updated_at = ?
-             WHERE instance_id = ? AND sent_count < ? AND paused = 0 AND circuit_open = 0",
+             WHERE instance_id = ? AND sent_count < COALESCE(?, sent_count + 1)
+               AND paused = 0 AND circuit_open = 0",
         )
         .bind(&today)
         .bind(now.to_rfc3339())
@@ -1643,29 +1660,33 @@ impl Store {
         self.get_instance_rate_limit(instance_id).await
     }
 
+    /// Changes the settings that are given. For the daily limit and the warm-up,
+    /// `Some(None)` removes it.
     pub async fn patch_instance_rate_limits(
         &self,
         instance_id: InstanceId,
-        daily_cap: Option<i64>,
+        daily_cap: Option<Option<i64>>,
+        warmup_started_at: Option<Option<DateTime<Utc>>>,
         quiet_hours_start: Option<i64>,
         quiet_hours_end: Option<i64>,
         timezone: Option<&str>,
     ) -> Result<InstanceRateLimit> {
         let current = self.get_instance_rate_limit(instance_id).await?;
         let daily_cap = daily_cap.unwrap_or(current.daily_cap);
-        if daily_cap <= 0 {
-            return Err(CoreError::Invalid("daily_cap must be positive".into()));
-        }
+        check_daily_cap(daily_cap)?;
+        let warmup = warmup_started_at.unwrap_or(current.warmup_started_at);
         let timezone = match timezone {
             Some(raw) => normalize_timezone(raw)?,
             None => current.timezone.clone(),
         };
         sqlx::query(
             "UPDATE instance_rate_limits
-             SET daily_cap = ?, quiet_hours_start = ?, quiet_hours_end = ?, timezone = ?, updated_at = ?
+             SET daily_cap = ?, warmup_started_at = ?, quiet_hours_start = ?, quiet_hours_end = ?,
+                 timezone = ?, updated_at = ?
              WHERE instance_id = ?",
         )
         .bind(daily_cap)
+        .bind(warmup.map(|at| at.to_rfc3339()))
         .bind(quiet_hours_start.or(current.quiet_hours_start))
         .bind(quiet_hours_end.or(current.quiet_hours_end))
         .bind(&timezone)
@@ -1958,7 +1979,10 @@ fn rate_limit_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<InstanceRateLimi
         daily_cap: row.try_get("daily_cap")?,
         sent_on_date: row.try_get("sent_on_date")?,
         sent_count: row.try_get("sent_count")?,
-        warmup_started_at: parse_time(row.try_get::<String, _>("warmup_started_at")?)?,
+        warmup_started_at: row
+            .try_get::<Option<String>, _>("warmup_started_at")?
+            .map(parse_time)
+            .transpose()?,
         circuit_open: circuit_open != 0,
         circuit_reason: row.try_get("circuit_reason")?,
         consecutive_errors: row.try_get("consecutive_errors")?,
@@ -2032,15 +2056,18 @@ mod tests {
     #[test]
     fn warmup_ramp_caps_increase_with_instance_age() {
         let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
-        assert_eq!(warmup_daily_cap(start, start, 200), 15);
-        assert_eq!(warmup_daily_cap(start, start + Duration::days(2), 200), 15);
-        assert_eq!(warmup_daily_cap(start, start + Duration::days(3), 200), 40);
-        assert_eq!(warmup_daily_cap(start, start + Duration::days(7), 200), 80);
-        assert_eq!(
-            warmup_daily_cap(start, start + Duration::days(14), 200),
-            200
-        );
-        assert_eq!(warmup_daily_cap(start, start, 10), 10);
+        let cap = |days, limit| warmup_daily_cap(Some(start), start + Duration::days(days), limit);
+        assert_eq!(cap(0, Some(200)), Some(15));
+        assert_eq!(cap(2, Some(200)), Some(15));
+        assert_eq!(cap(3, Some(200)), Some(40));
+        assert_eq!(cap(7, Some(200)), Some(80));
+        assert_eq!(cap(14, Some(200)), Some(200));
+        assert_eq!(cap(0, Some(10)), Some(10));
+        // Either setting works without the other, and neither means no limit.
+        assert_eq!(cap(0, None), Some(15));
+        assert_eq!(cap(14, None), None);
+        assert_eq!(warmup_daily_cap(None, start, Some(30)), Some(30));
+        assert_eq!(warmup_daily_cap(None, start, None), None);
     }
 
     #[test]
