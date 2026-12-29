@@ -899,22 +899,14 @@ async fn tool_stage_send(
         })));
     }
 
-    if let Err(err) = actions::require_sendable(state, &instance, to).await {
-        return api_to_tool(err);
-    }
-    let sent = match state
-        .engine
-        .send_text(
-            &instance.engine_name,
-            SendTextRequest {
-                to: to.to_string(),
-                text: text.to_string(),
-            },
-        )
-        .await
-    {
+    let request = SendTextRequest {
+        to: to.to_string(),
+        text: text.to_string(),
+    };
+    let send = state.engine.send_text(&instance.engine_name, request);
+    let sent = match actions::send_counted(state, &instance, to, send).await {
         Ok(sent) => sent,
-        Err(err) => return Ok(tool_err(format!("engine error: {err}"))),
+        Err(err) => return action_to_tool(err),
     };
     let staged = match state
         .store

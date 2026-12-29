@@ -1,9 +1,9 @@
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::error::{CoreError, Result};
-use crate::ids::InboundMessageId;
+use crate::ids::{InboundMessageId, InstanceId};
 use crate::inbox::{
     inbound_from_row, queue_deliveries, InboundMessage, InsertInboundResult, NewInboundMessage,
 };
@@ -27,6 +27,12 @@ pub(crate) enum WriteOp {
         entry: Box<AuditLog>,
         details_json: String,
         reply: oneshot::Sender<Result<AuditLog>>,
+    },
+    CountSend {
+        instance_id: InstanceId,
+        cap: Option<i64>,
+        now: DateTime<Utc>,
+        reply: oneshot::Sender<Result<bool>>,
     },
     #[cfg(test)]
     FailBatch { reply: oneshot::Sender<Result<()>> },
@@ -97,6 +103,7 @@ async fn commit_batch(
 enum BatchReply {
     Inbound(InsertInboundResult),
     Audit(AuditLog),
+    CountSend(bool),
 }
 
 fn finish_ok(inbound_dedup: &Arc<RwLock<InboundDedup>>, op: WriteOp, reply: BatchReply) {
@@ -106,6 +113,9 @@ fn finish_ok(inbound_dedup: &Arc<RwLock<InboundDedup>>, op: WriteOp, reply: Batc
             let _ = tx.send(Ok(value));
         }
         (WriteOp::Audit { reply: tx, .. }, BatchReply::Audit(value)) => {
+            let _ = tx.send(Ok(value));
+        }
+        (WriteOp::CountSend { reply: tx, .. }, BatchReply::CountSend(value)) => {
             let _ = tx.send(Ok(value));
         }
         _ => {}
@@ -118,6 +128,12 @@ fn finish_err(op: WriteOp, message: &str) {
             let _ = reply.send(Err(CoreError::Invalid(message.to_string())));
         }
         WriteOp::Audit { reply, .. } => {
+            let _ = reply.send(Err(CoreError::Invalid(message.to_string())));
+        }
+        WriteOp::CountSend {
+            instance_id, reply, ..
+        } => {
+            tracing::error!(%instance_id, "a send was not counted: {message}");
             let _ = reply.send(Err(CoreError::Invalid(message.to_string())));
         }
         #[cfg(test)]
@@ -150,6 +166,15 @@ async fn apply_batch(writer: &SqlitePool, batch: &[WriteOp]) -> Result<Vec<Batch
                 } => {
                     apply_audit(&mut conn, entry, details_json).await?;
                     replies.push(BatchReply::Audit((**entry).clone()));
+                }
+                WriteOp::CountSend {
+                    instance_id,
+                    cap,
+                    now,
+                    ..
+                } => {
+                    let counted = apply_count_send(&mut conn, *instance_id, *cap, *now).await?;
+                    replies.push(BatchReply::CountSend(counted));
                 }
                 #[cfg(test)]
                 WriteOp::FailBatch { .. } => {
@@ -272,6 +297,30 @@ async fn apply_inbound(
         message,
         inserted: true,
     })
+}
+
+/// One statement checks the limit, starts a new day and counts, so sends at
+/// the same moment can neither pass the limit nor reset each other's count.
+async fn apply_count_send(
+    conn: &mut sqlx::sqlite::SqliteConnection,
+    instance_id: InstanceId,
+    cap: Option<i64>,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    let result = sqlx::query(
+        "UPDATE instance_rate_limits
+         SET sent_count = CASE WHEN sent_on_date = ?1 THEN sent_count + 1 ELSE 1 END,
+             sent_on_date = ?1, updated_at = ?2
+         WHERE instance_id = ?3 AND paused = 0 AND circuit_open = 0
+           AND (?4 IS NULL OR CASE WHEN sent_on_date = ?1 THEN sent_count ELSE 0 END < ?4)",
+    )
+    .bind(crate::outreach::utc_date_key(now))
+    .bind(now.to_rfc3339())
+    .bind(instance_id.to_string())
+    .bind(cap)
+    .execute(&mut *conn)
+    .await?;
+    Ok(result.rows_affected() == 1)
 }
 
 pub(crate) async fn apply_audit(

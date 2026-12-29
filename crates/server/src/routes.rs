@@ -296,18 +296,12 @@ async fn send_text(
         return Err(ApiError::forbidden());
     }
     let instance = resolve_instance(&state, &auth, &instance_id).await?;
-    crate::actions::require_sendable(&state, &instance, &body.to).await?;
-    let sent = state
-        .engine
-        .send_text(
-            &instance.engine_name,
-            SendTextRequest {
-                to: body.to,
-                text: body.text,
-            },
-        )
-        .await
-        .map_err(ApiError::from)?;
+    let request = SendTextRequest {
+        to: body.to.clone(),
+        text: body.text,
+    };
+    let send = state.engine.send_text(&instance.engine_name, request);
+    let sent = crate::actions::send_counted(&state, &instance, &body.to, send).await?;
     state
         .store
         .append_audit(

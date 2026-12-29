@@ -95,3 +95,10 @@ pub enum EngineError {
     #[error("instance `{0}` is not registered on the mock engine")]
     UnknownInstance(String),
 }
+
+impl EngineError {
+    /// Whether the message may have reached WhatsApp despite the error.
+    pub fn may_have_sent(&self) -> bool {
+        matches!(self, Self::Unconfirmed(_) | Self::Parse(_))
+    }
+}

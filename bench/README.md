@@ -19,3 +19,7 @@ clients gave at most 4,525 a second for Evolution API and at least 32,197 for
 `evolution-rust`, about 7 times more, where `loadgen` shows 18 to 23 times.
 ApacheBench uses one thread and may hold the faster side back. The main README
 quotes the lower ratio.
+
+Sends are measured on a number with no daily limit, the default. With a limit, each
+send first saves its place in the day's count, so the power-cut-safe mode accepts
+about half as many: 451 a second against 909 on 2026-12-30.

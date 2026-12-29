@@ -1,13 +1,16 @@
 //! Everything an administrator can do in a chat besides plain text, and the
 //! one check every direct send passes, over REST and MCP alike.
 
+use std::future::Future;
+
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use chrono::Utc;
 use evolution_core::{
-    AuthContext, Group, MessageKey, NumberCheck, Outgoing, Performed, Presence, SendBlock,
-    WhatsAppInstance, MAX_MEDIA_BYTES,
+    AuthContext, EngineError, Group, MessageKey, NumberCheck, Outgoing, Performed, Presence,
+    RateLimitDefaults, SendBlock, Store, WhatsAppInstance, MAX_MEDIA_BYTES,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -55,6 +58,46 @@ pub(crate) async fn require_sendable(
     Err(ApiError::conflict(reason))
 }
 
+/// Sends one new message, counted towards the number's daily limit. The place
+/// is taken before sending, so that simultaneous sends cannot pass the limit,
+/// and given back only when the message certainly did not leave.
+pub(crate) async fn send_counted<T>(
+    state: &AppState,
+    instance: &WhatsAppInstance,
+    to: &str,
+    send: impl Future<Output = Result<T, EngineError>>,
+) -> ApiResult<T> {
+    require_sendable(state, instance, to).await?;
+    let store = &state.store;
+    let limit = store
+        .ensure_instance_rate_limit(instance, &RateLimitDefaults::default())
+        .await?;
+    let now = Utc::now();
+    if Store::effective_daily_cap(&limit, now).is_none() {
+        // Nothing to hold a place in, so do not make the send wait for one.
+        let sent = send.await?;
+        store.count_unlimited_send(instance.id, Utc::now()).await;
+        return Ok(sent);
+    }
+    if !store.try_consume_daily_send(instance.id, now).await? {
+        // It may have been paused since the first check.
+        require_sendable(state, instance, to).await?;
+        return Err(ApiError::conflict(
+            "this number has reached its daily limit; raise it on the Safety page \
+             or wait for midnight UTC",
+        ));
+    }
+    match send.await {
+        Ok(sent) => Ok(sent),
+        Err(err) => {
+            if !err.may_have_sent() {
+                store.refund_daily_send(instance.id, now).await?;
+            }
+            Err(err.into())
+        }
+    }
+}
+
 pub(crate) async fn perform(
     state: &AppState,
     auth: &AuthContext,
@@ -64,12 +107,16 @@ pub(crate) async fn perform(
 ) -> ApiResult<Performed> {
     require_admin(auth)?;
     action.validate()?;
-    // Taking a message back must work even when nothing else may be sent.
-    if !matches!(action, Outgoing::Delete { .. }) {
-        require_sendable(state, instance, to).await?;
-    }
-    let engine = &state.engine;
-    let done = engine.perform(&instance.engine_name, to, action).await?;
+    let send = state.engine.perform(&instance.engine_name, to, action);
+    let done = if action.is_new_message() {
+        send_counted(state, instance, to, send).await?
+    } else {
+        // Taking a message back must work even when nothing else may be sent.
+        if !matches!(action, Outgoing::Delete { .. }) {
+            require_sendable(state, instance, to).await?;
+        }
+        send.await?
+    };
     let details = json!({ "chat_id": done.chat_id, "message_id": done.id });
     audit(state, auth, instance, action.kind(), details).await;
     Ok(done)
