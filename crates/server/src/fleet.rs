@@ -6,8 +6,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use evolution_core::{
-    warmup_daily_cap, warmup_day, AuthContext, InstanceId, InstanceRateLimit, RateLimitDefaults,
-    StagedSendStatus, TenantId, WhatsAppInstance,
+    warmup_daily_cap, warmup_day, AuthContext, CoreError, InstanceId, InstanceRateLimit,
+    RateLimitDefaults, StagedSendStatus, TenantId, WhatsAppInstance,
 };
 use serde::{Deserialize, Serialize};
 
@@ -54,17 +54,29 @@ pub(crate) async fn create_instance_route(
     require_admin(&auth)?;
     let tenant_id = resolve_tenant(&auth, body.tenant_id.as_deref())?;
     let engine_kind = body.engine.as_deref().unwrap_or("mock");
-    let engine_name = body
+    let chosen = body
         .engine_name
         .as_deref()
         .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| slug_engine_name(&body.name));
-    let instance = state
-        .store
-        .create_instance_with_kind(auth.scope, tenant_id, &body.name, &engine_name, engine_kind)
-        .await?;
+        .filter(|value| !value.is_empty());
+    let engine_name = chosen.map_or_else(|| slug_engine_name(&body.name), ToOwned::to_owned);
+    let create = |engine_name: String| {
+        let (store, name) = (&state.store, &body.name);
+        async move {
+            store
+                .create_instance_with_kind(auth.scope, tenant_id, name, &engine_name, engine_kind)
+                .await
+        }
+    };
+    let instance = match create(engine_name.clone()).await {
+        // Another line has the same display name. The caller did not pick this
+        // engine name, so pick a free one instead of refusing.
+        Err(CoreError::Conflict(_)) if chosen.is_none() => {
+            let unique = uuid::Uuid::new_v4().simple().to_string();
+            create(format!("{engine_name}-{}", &unique[..8])).await?
+        }
+        other => other?,
+    };
     state.engine_ready(&instance.engine_name).await;
     state
         .store
@@ -594,6 +606,7 @@ fn slug_engine_name(name: &str) -> String {
         .to_ascii_lowercase()
         .chars()
         .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+        .take(48)
         .collect();
     let slug = slug.trim_matches('-');
     if slug.is_empty() {

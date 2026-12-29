@@ -661,6 +661,18 @@ impl Store {
         Ok(instance)
     }
 
+    /// Names held by more than one organisation, from before that was refused.
+    pub async fn shared_engine_names(&self) -> Result<Vec<String>> {
+        let names = sqlx::query_scalar(
+            "SELECT engine_name FROM whatsapp_instances
+             GROUP BY engine_name COLLATE NOCASE
+             HAVING COUNT(DISTINCT organization_id) > 1",
+        )
+        .fetch_all(self.reader())
+        .await?;
+        Ok(names)
+    }
+
     pub async fn create_instance(
         &self,
         scope: AuthScope,
@@ -689,6 +701,7 @@ impl Store {
                 "instance name and engine_name are required".into(),
             ));
         }
+        validate_engine_name(engine_name.trim())?;
         let engine_kind = normalize_engine_kind(engine_kind)?;
         match self
             .insert_instance_with_kind(
@@ -701,9 +714,11 @@ impl Store {
             .await
         {
             Ok(instance) => Ok(instance),
-            Err(CoreError::Database(err)) if is_unique_violation(&err) => Err(CoreError::Conflict(
-                "engine_name already exists in this organization".into(),
-            )),
+            Err(CoreError::Database(err))
+                if is_unique_violation(&err) || is_engine_name_taken(&err) =>
+            {
+                Err(CoreError::Conflict("engine_name is already in use".into()))
+            }
             Err(err) => Err(err),
         }
     }
@@ -1499,6 +1514,22 @@ fn decode_token_hash(hex_hash: &str) -> Result<[u8; 32]> {
     bytes
         .try_into()
         .map_err(|_| CoreError::Invalid("invalid token hash length".into()))
+}
+
+/// The name becomes a URL path segment and a session file name.
+fn validate_engine_name(engine_name: &str) -> Result<()> {
+    let allowed = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_');
+    if engine_name.len() > 64 || !engine_name.bytes().all(allowed) {
+        return Err(CoreError::Invalid(
+            "engine_name may only contain letters, digits, `-` and `_`, up to 64 characters".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn is_engine_name_taken(err: &sqlx::Error) -> bool {
+    err.as_database_error()
+        .is_some_and(|err| err.message().contains("engine_name is already in use"))
 }
 
 fn normalize_engine_kind(raw: &str) -> Result<&'static str> {
