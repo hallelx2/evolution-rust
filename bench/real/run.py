@@ -40,6 +40,7 @@ IDLE_S = 15
 # evolution-rust gets through a round in a tenth of a second, too short to time.
 LONGER = 10
 CROWD = 256
+WARM_READS = 40000
 KEY = secrets.token_hex(16)
 
 
@@ -250,8 +251,12 @@ def measure(target):
         idle, idle_from = target.cpu(), time.perf_counter()
         time.sleep(IDLE_S)
         result["idle_cpu"] = (target.cpu() - idle) * 100 / (time.perf_counter() - idle_from)
+        # Node compiles its busy code as it runs, and its reads kept speeding up for
+        # about 30,000 requests. Measure both sides only once they are warm.
         target.ingest("warm")
-        target.status()
+        target.send()
+        for _ in range(WARM_READS // READS):
+            target.status()
         runs = []
         for index in range(REPEATS):
             time.sleep(1)
@@ -365,6 +370,7 @@ def render(node, rust, full, runs):
         "  time. More requests also means more memory in use at the end.",
         "- Both sides run as Docker containers on the host's network, and the kernel counts CPU and memory the",
         "  same way for each: unshared and shared memory, no file cache. Start-up includes Docker's own time.",
+        f"- Both sides handle {WARM_READS:,} reads or more before anything is timed, because Node gets faster as it warms up.",
         "- Database growth is Postgres's or SQLite's own size, without their write-ahead logs.",
         "- Evolution API carries more features in its image; size compares what you must deploy.", "",
     ]
