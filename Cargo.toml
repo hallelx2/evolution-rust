@@ -12,6 +12,7 @@ rust-version = "1.85"
 
 [workspace.dependencies]
 async-trait = "0.1"
+base64 = "0.22"
 axum = "0.8"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 evolution-core = { path = "crates/core" }

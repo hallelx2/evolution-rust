@@ -818,6 +818,7 @@ name = "evolution-core"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "hex",
  "parking_lot 0.12.5",

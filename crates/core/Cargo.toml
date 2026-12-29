@@ -9,6 +9,7 @@ description = "Multi-tenant domain model, scoped store, and WhatsAppEngine adapt
 
 [dependencies]
 async-trait.workspace = true
+base64.workspace = true
 chrono.workspace = true
 hex.workspace = true
 rand.workspace = true

@@ -1,5 +1,6 @@
 mod evolution;
 mod mock;
+mod outgoing;
 mod types;
 mod whatsapp_rust;
 
@@ -9,6 +10,10 @@ use async_trait::async_trait;
 
 pub use evolution::EvolutionAdapter;
 pub use mock::MockEngine;
+pub use outgoing::{
+    Group, Media, MediaKind, MessageKey, NumberCheck, Outgoing, Performed, Presence,
+    MAX_MEDIA_BYTES,
+};
 pub use types::{
     Chat, EngineError, InboundEvent, InboundSink, InstanceStatus, Message, PairingCode, PairingQr,
     SendTextRequest, SentMessage, SinkError,
@@ -32,6 +37,42 @@ pub trait WhatsAppEngine: Send + Sync {
         instance_name: &str,
         request: SendTextRequest,
     ) -> Result<SentMessage, EngineError>;
+    /// Send or change something in a chat. `to` is a phone number or chat id.
+    async fn perform(
+        &self,
+        _instance_name: &str,
+        _to: &str,
+        _action: &Outgoing,
+    ) -> Result<Performed, EngineError> {
+        Err(EngineError::Unsupported("this action"))
+    }
+    async fn mark_read(
+        &self,
+        _instance_name: &str,
+        _to: &str,
+        _messages: &[MessageKey],
+    ) -> Result<(), EngineError> {
+        Err(EngineError::Unsupported("read receipts"))
+    }
+    async fn set_presence(
+        &self,
+        _instance_name: &str,
+        _to: &str,
+        _presence: Presence,
+    ) -> Result<(), EngineError> {
+        Err(EngineError::Unsupported("typing indicators"))
+    }
+    /// One answer per number, in the same order.
+    async fn check_numbers(
+        &self,
+        _instance_name: &str,
+        _numbers: &[String],
+    ) -> Result<Vec<NumberCheck>, EngineError> {
+        Err(EngineError::Unsupported("number checks"))
+    }
+    async fn list_groups(&self, _instance_name: &str) -> Result<Vec<Group>, EngineError> {
+        Err(EngineError::Unsupported("groups"))
+    }
     async fn pairing_qr(&self, instance_name: &str) -> Result<PairingQr, EngineError> {
         let status = self.instance_status(instance_name).await?;
         Ok(PairingQr {

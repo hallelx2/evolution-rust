@@ -1654,7 +1654,7 @@ impl Store {
         reason: &str,
     ) -> Result<RecipientSuppression> {
         self.get_tenant(scope, tenant_id).await?;
-        let recipient = recipient.trim();
+        let recipient = &recipient_key(recipient);
         if recipient.is_empty() {
             return Err(CoreError::Invalid("recipient is required".into()));
         }
@@ -1688,7 +1688,7 @@ impl Store {
              FROM recipient_suppressions WHERE tenant_id = ? AND recipient = ?",
         )
         .bind(tenant_id.to_string())
-        .bind(recipient.trim())
+        .bind(recipient_key(recipient))
         .fetch_optional(self.reader())
         .await?;
         row.as_ref().map(suppression_from_row).transpose()
@@ -1739,7 +1739,7 @@ impl Store {
                 updated_at = excluded.updated_at",
         )
         .bind(tenant_id.to_string())
-        .bind(recipient.trim())
+        .bind(recipient_key(recipient))
         .bind(now.to_rfc3339())
         .bind(now.to_rfc3339())
         .bind(now.to_rfc3339())
@@ -1747,6 +1747,20 @@ impl Store {
         .await?;
         Ok(())
     }
+}
+
+/// One spelling per phone number, so that an opt-out holds however the number is
+/// written. Groups and hidden ids keep theirs. Migration 12 does the same.
+fn recipient_key(raw: &str) -> String {
+    let raw = raw.trim();
+    let number = raw
+        .strip_suffix("@s.whatsapp.net")
+        .or_else(|| raw.strip_suffix("@c.us"))
+        .unwrap_or(raw);
+    if number.contains('@') {
+        return number.to_string();
+    }
+    number.replace(['+', ' ', '-', '(', ')', '.'], "")
 }
 
 const JOB_SELECT: &str =

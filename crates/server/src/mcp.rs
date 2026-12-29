@@ -7,11 +7,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use evolution_core::{
-    AuthContext, CalendarSlotId, CampaignId, CoreError, InstanceId, SendTextRequest,
-    StagedSendStatus, TenantId,
+    AuthContext, CalendarSlotId, CampaignId, CoreError, InstanceId, MessageKey, Outgoing, Presence,
+    SendTextRequest, StagedSendStatus, TenantId,
 };
 use serde_json::{json, Map, Value};
 
+use crate::actions;
 use crate::error::ApiError;
 use crate::outreach_routes::{
     self, AddRecipientsInput, CreateCampaignInput, DraftCalendarInput, DraftSequenceInput,
@@ -369,6 +370,96 @@ fn tool_definitions() -> Vec<Value> {
             }),
         ),
         tool(
+            "send_message",
+            "Send or change something in a chat at once. Administrators only, and only on an instance with an explicit auto-send policy; otherwise use stage_send. `action.type` is text, reply, media, location, contact, poll, reaction, edit or delete.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "instance_id": { "type": "string", "description": "WhatsApp instance UUID" },
+                    "to": { "type": "string", "description": "Recipient phone number or chat id" },
+                    "action": {
+                        "type": "object",
+                        "description": "text: {text}. reply: {text, to:{id,from_me,participant}, quoted_text}. media: {kind: image|video|audio|voice|document|sticker, mimetype, data (base64), caption, file_name}. location: {latitude, longitude, name, address}. contact: {name, phone}. poll: {question, options, choices}. reaction: {message:{id,from_me,participant}, emoji}. edit: {message_id, text}. delete: {message:{id,from_me,participant}}.",
+                        "properties": {
+                            "type": {
+                                "type": "string",
+                                "enum": ["text", "reply", "media", "location", "contact", "poll", "reaction", "edit", "delete"]
+                            }
+                        },
+                        "required": ["type"]
+                    }
+                },
+                "required": ["instance_id", "to", "action"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "mark_read",
+            "Mark messages in a chat as read. Administrators only.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "instance_id": { "type": "string", "description": "WhatsApp instance UUID" },
+                    "chat_id": { "type": "string", "description": "Phone number or chat id" },
+                    "messages": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 100,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "from_me": { "type": "boolean" },
+                                "participant": { "type": "string", "description": "Author, needed in groups" }
+                            },
+                            "required": ["id"]
+                        }
+                    }
+                },
+                "required": ["instance_id", "chat_id", "messages"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "set_presence",
+            "Show or stop the typing or recording indicator in a chat. Administrators only.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "instance_id": { "type": "string", "description": "WhatsApp instance UUID" },
+                    "chat_id": { "type": "string", "description": "Phone number or chat id" },
+                    "presence": { "type": "string", "enum": ["typing", "recording", "paused"] }
+                },
+                "required": ["instance_id", "chat_id", "presence"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "check_numbers",
+            "Check which phone numbers are on WhatsApp. Administrators only.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "instance_id": { "type": "string", "description": "WhatsApp instance UUID" },
+                    "numbers": { "type": "array", "minItems": 1, "maxItems": 50, "items": { "type": "string" } }
+                },
+                "required": ["instance_id", "numbers"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "list_groups",
+            "List the WhatsApp groups an owned instance is in.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "instance_id": { "type": "string", "description": "WhatsApp instance UUID" }
+                },
+                "required": ["instance_id"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
             "upsert_contact_notes",
             "Create or replace operator notes for a contact on an owned instance.",
             json!({
@@ -570,6 +661,11 @@ async fn tools_call(
         "search_messages" => tool_search_messages(state, auth, arguments).await,
         "upsert_contact_notes" => tool_upsert_contact_notes(state, auth, arguments).await,
         "stage_send" => tool_stage_send(state, auth, arguments).await,
+        "send_message" => tool_send_message(state, auth, arguments).await,
+        "mark_read" => tool_mark_read(state, auth, arguments).await,
+        "set_presence" => tool_set_presence(state, auth, arguments).await,
+        "check_numbers" => tool_check_numbers(state, auth, arguments).await,
+        "list_groups" => tool_list_groups(state, auth, arguments).await,
         "create_campaign" => tool_create_campaign(state, auth, arguments).await,
         "add_recipients" => tool_add_recipients(state, auth, arguments).await,
         "draft_sequence" => tool_draft_sequence(state, auth, arguments).await,
@@ -802,6 +898,9 @@ async fn tool_stage_send(
         })));
     }
 
+    if let Err(err) = actions::require_sendable(state, &instance, to).await {
+        return api_to_tool(err);
+    }
     let sent = match state
         .engine
         .send_text(
@@ -851,6 +950,99 @@ async fn tool_stage_send(
         "instance_id": instance.id,
         "sent": sent
     })))
+}
+
+/// One field of the arguments, read into its type.
+fn field<T: serde::de::DeserializeOwned>(arguments: &Value, name: &str) -> Result<T, RpcFail> {
+    let value = arguments.get(name).cloned().unwrap_or(Value::Null);
+    serde_json::from_value(value).map_err(|err| RpcFail::Rpc {
+        code: -32602,
+        message: format!("Invalid `{name}`: {err}"),
+    })
+}
+
+async fn tool_send_message(
+    state: &AppState,
+    auth: &AuthContext,
+    arguments: &Value,
+) -> Result<Value, RpcFail> {
+    let instance = resolve_owned_instance(state, auth, arguments).await?;
+    let to = required_str(arguments, "to")?;
+    let action: Outgoing = field(arguments, "action")?;
+    match state.store.auto_send_policy(auth.scope, instance.id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return Ok(tool_err(
+                "this number has no auto-send policy; use stage_send so that a person approves it",
+            ));
+        }
+        Err(err) => return core_to_tool(err),
+    }
+    match actions::perform(state, auth, &instance, to, &action).await {
+        Ok(done) => Ok(tool_ok(json!({ "live_send": true, "sent": done }))),
+        Err(err) => action_to_tool(err),
+    }
+}
+
+async fn tool_mark_read(
+    state: &AppState,
+    auth: &AuthContext,
+    arguments: &Value,
+) -> Result<Value, RpcFail> {
+    let instance = resolve_owned_instance(state, auth, arguments).await?;
+    let chat_id = required_str(arguments, "chat_id")?;
+    let messages: Vec<MessageKey> = field(arguments, "messages")?;
+    match actions::mark_read(state, auth, &instance, chat_id, &messages).await {
+        Ok(()) => Ok(tool_ok(json!({ "read": messages.len() }))),
+        Err(err) => action_to_tool(err),
+    }
+}
+
+async fn tool_set_presence(
+    state: &AppState,
+    auth: &AuthContext,
+    arguments: &Value,
+) -> Result<Value, RpcFail> {
+    let instance = resolve_owned_instance(state, auth, arguments).await?;
+    let chat_id = required_str(arguments, "chat_id")?;
+    let presence: Presence = field(arguments, "presence")?;
+    match actions::set_presence(state, auth, &instance, chat_id, presence).await {
+        Ok(()) => Ok(tool_ok(json!({ "presence": presence }))),
+        Err(err) => action_to_tool(err),
+    }
+}
+
+async fn tool_check_numbers(
+    state: &AppState,
+    auth: &AuthContext,
+    arguments: &Value,
+) -> Result<Value, RpcFail> {
+    let instance = resolve_owned_instance(state, auth, arguments).await?;
+    let numbers: Vec<String> = field(arguments, "numbers")?;
+    match actions::check_numbers(state, auth, &instance, &numbers).await {
+        Ok(checked) => Ok(tool_ok(json!({ "numbers": checked }))),
+        Err(err) => action_to_tool(err),
+    }
+}
+
+async fn tool_list_groups(
+    state: &AppState,
+    auth: &AuthContext,
+    arguments: &Value,
+) -> Result<Value, RpcFail> {
+    let instance = resolve_owned_instance(state, auth, arguments).await?;
+    match state.engine.list_groups(&instance.engine_name).await {
+        Ok(groups) => Ok(tool_ok(json!({ "groups": groups }))),
+        Err(err) => Ok(tool_err(format!("engine error: {err}"))),
+    }
+}
+
+/// An engine failure is an answer for the model, not a protocol error.
+fn action_to_tool(err: ApiError) -> Result<Value, RpcFail> {
+    match err.status {
+        StatusCode::BAD_GATEWAY | StatusCode::NOT_IMPLEMENTED => Ok(tool_err(err.message)),
+        _ => api_to_tool(err),
+    }
 }
 
 async fn tool_create_campaign(

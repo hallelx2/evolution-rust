@@ -4,12 +4,15 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::{
-    Chat, EngineError, InstanceStatus, Message, PairingCode, PairingQr, SendTextRequest,
+    outgoing, Chat, EngineError, Group, InstanceStatus, MediaKind, Message, MessageKey,
+    NumberCheck, Outgoing, PairingCode, PairingQr, Performed, Presence, SendTextRequest,
     SentMessage, WhatsAppEngine,
 };
 
 /// WhatsApp accepts a pairing code for about three minutes.
 const PAIRING_CODE_SECS: u64 = 180;
+/// Evolution API shows typing for this long, and answers only afterwards.
+const TYPING_MS: u64 = 3_000;
 
 /// Evolution API `v2.3.7` REST adapter.
 ///
@@ -17,7 +20,9 @@ const PAIRING_CODE_SECS: u64 = 180;
 /// - `GET  /instance/connectionState/{instance}`
 /// - `POST /chat/findChats/{instance}`
 /// - `POST /chat/findMessages/{instance}`
-/// - `POST /message/sendText/{instance}`
+/// - `POST /message/send*/{instance}`
+/// - `/chat/*` for edits, deletes, read receipts, presence and number checks
+/// - `GET  /group/fetchAllGroups/{instance}`
 ///
 /// Authentication uses the `apikey` header.
 #[derive(Clone)]
@@ -72,6 +77,11 @@ impl EvolutionAdapter {
             });
         }
         Ok(body.to_vec())
+    }
+
+    async fn post(&self, path: String, body: Value) -> Result<Value, EngineError> {
+        self.send(self.client.post(self.url(&path)).json(&body))
+            .await
     }
 
     async fn send(&self, request: reqwest::RequestBuilder) -> Result<Value, EngineError> {
@@ -155,6 +165,106 @@ impl WhatsAppEngine for EvolutionAdapter {
         parse_sent(value, &request)
     }
 
+    async fn perform(
+        &self,
+        instance_name: &str,
+        to: &str,
+        action: &Outgoing,
+    ) -> Result<Performed, EngineError> {
+        action.validate()?;
+        let chat_id = outgoing::recipient(to)?;
+        let (route, mut body) = action_request(&chat_id, action);
+        let path = format!("/{route}/{instance_name}");
+        let value = if matches!(action, Outgoing::Delete { .. }) {
+            let request = self.client.delete(self.url(&path)).json(&body);
+            self.send(request).await?
+        } else {
+            body["number"] = json!(chat_id);
+            self.post(path, body).await?
+        };
+        // Without an id the message could never be edited, deleted or matched.
+        let id = value.pointer("/key/id").and_then(Value::as_str);
+        let id = id.ok_or_else(|| EngineError::Unconfirmed("no message id returned".into()))?;
+        let chat = value.pointer("/key/remoteJid").and_then(Value::as_str);
+        Ok(Performed {
+            id: id.to_string(),
+            chat_id: chat.unwrap_or(&chat_id).to_string(),
+        })
+    }
+
+    async fn mark_read(
+        &self,
+        instance_name: &str,
+        to: &str,
+        messages: &[MessageKey],
+    ) -> Result<(), EngineError> {
+        let chat_id = outgoing::chat_id(to);
+        let keys: Vec<Value> = messages.iter().map(|key| key_json(&chat_id, key)).collect();
+        let path = format!("/chat/markMessageAsRead/{instance_name}");
+        self.post(path, json!({ "readMessages": keys })).await?;
+        Ok(())
+    }
+
+    async fn set_presence(
+        &self,
+        instance_name: &str,
+        to: &str,
+        presence: Presence,
+    ) -> Result<(), EngineError> {
+        let (presence, delay) = match presence {
+            Presence::Typing => ("composing", TYPING_MS),
+            Presence::Recording => ("recording", TYPING_MS),
+            Presence::Paused => ("paused", 0),
+        };
+        let body = json!({ "number": outgoing::chat_id(to), "presence": presence, "delay": delay });
+        let path = format!("/chat/sendPresence/{instance_name}");
+        self.post(path, body).await?;
+        Ok(())
+    }
+
+    async fn check_numbers(
+        &self,
+        instance_name: &str,
+        numbers: &[String],
+    ) -> Result<Vec<NumberCheck>, EngineError> {
+        let digits: Vec<String> = numbers.iter().map(|raw| outgoing::digits(raw)).collect();
+        let path = format!("/chat/whatsappNumbers/{instance_name}");
+        let value = self.post(path, json!({ "numbers": digits })).await?;
+        let rows = value
+            .as_array()
+            .ok_or_else(|| EngineError::Parse("expected a list of numbers".into()))?;
+        let check = |(number, digits): (&String, &String)| {
+            let row = rows.iter().find(|row| row["number"] == **digits);
+            let exists = row.is_some_and(|row| row["exists"] == true);
+            let jid = row.and_then(|row| row["jid"].as_str()).filter(|_| exists);
+            NumberCheck {
+                number: number.clone(),
+                exists,
+                chat_id: jid.map(ToOwned::to_owned),
+            }
+        };
+        Ok(numbers.iter().zip(&digits).map(check).collect())
+    }
+
+    async fn list_groups(&self, instance_name: &str) -> Result<Vec<Group>, EngineError> {
+        let path = format!("/group/fetchAllGroups/{instance_name}");
+        let request = self.client.get(self.url(&path));
+        let value = self
+            .send(request.query(&[("getParticipants", "false")]))
+            .await?;
+        let rows = value
+            .as_array()
+            .ok_or_else(|| EngineError::Parse("expected a list of groups".into()))?;
+        let group = |row: &Value| {
+            Some(Group {
+                id: row["id"].as_str()?.to_string(),
+                subject: row["subject"].as_str().map(ToOwned::to_owned),
+                size: row["size"].as_u64().and_then(|size| size.try_into().ok()),
+            })
+        };
+        Ok(rows.iter().filter_map(group).collect())
+    }
+
     async fn pairing_code(
         &self,
         instance_name: &str,
@@ -193,6 +303,92 @@ impl WhatsAppEngine for EvolutionAdapter {
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
         })
+    }
+}
+
+fn key_json(chat_id: &str, key: &MessageKey) -> Value {
+    let mut json = json!({ "remoteJid": chat_id, "fromMe": key.from_me, "id": key.id });
+    if let Some(participant) = &key.participant {
+        json["participant"] = json!(participant);
+    }
+    json
+}
+
+/// The route and body for an action, without the instance and the number.
+fn action_request(chat_id: &str, action: &Outgoing) -> (&'static str, Value) {
+    match action {
+        Outgoing::Text { text } => ("message/sendText", json!({ "text": text })),
+        Outgoing::Reply {
+            text,
+            to,
+            quoted_text,
+        } => {
+            let quoted = json!({
+                "key": key_json(chat_id, to),
+                "message": { "conversation": quoted_text.as_deref().unwrap_or("") },
+            });
+            (
+                "message/sendText",
+                json!({ "text": text, "quoted": quoted }),
+            )
+        }
+        Outgoing::Media(media) => match media.kind {
+            MediaKind::Voice => ("message/sendWhatsAppAudio", json!({ "audio": media.data })),
+            MediaKind::Sticker => ("message/sendSticker", json!({ "sticker": media.data })),
+            kind => {
+                let mut body = json!({
+                    "mediatype": kind,
+                    "mimetype": media.mimetype,
+                    "media": media.data,
+                });
+                if let Some(caption) = &media.caption {
+                    body["caption"] = json!(caption);
+                }
+                if let Some(file_name) = &media.file_name {
+                    body["fileName"] = json!(file_name);
+                }
+                ("message/sendMedia", body)
+            }
+        },
+        Outgoing::Location {
+            latitude,
+            longitude,
+            name,
+            address,
+        } => (
+            "message/sendLocation",
+            json!({
+                "latitude": latitude,
+                "longitude": longitude,
+                "name": name.as_deref().unwrap_or(""),
+                "address": address.as_deref().unwrap_or(""),
+            }),
+        ),
+        Outgoing::Contact { name, phone } => {
+            let digits = outgoing::digits(phone);
+            let phone = format!("+{digits}");
+            let contact = json!({ "fullName": name, "wuid": digits, "phoneNumber": phone });
+            ("message/sendContact", json!({ "contact": [contact] }))
+        }
+        Outgoing::Poll {
+            question,
+            options,
+            choices,
+        } => (
+            "message/sendPoll",
+            json!({ "name": question, "selectableCount": choices, "values": options }),
+        ),
+        Outgoing::Reaction { message, emoji } => (
+            "message/sendReaction",
+            json!({ "key": key_json(chat_id, message), "reaction": emoji }),
+        ),
+        Outgoing::Edit { message_id, text } => {
+            let key = json!({ "remoteJid": chat_id, "fromMe": true, "id": message_id });
+            ("chat/updateMessage", json!({ "key": key, "text": text }))
+        }
+        Outgoing::Delete { message } => {
+            ("chat/deleteMessageForEveryone", key_json(chat_id, message))
+        }
     }
 }
 

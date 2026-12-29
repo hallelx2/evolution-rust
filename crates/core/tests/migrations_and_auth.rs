@@ -35,6 +35,7 @@ async fn fresh_sqlite_applies_timestamped_migrations_in_order() {
             20261229000009,
             20261229000010,
             20261229000011,
+            20261229000012,
         ]
     );
 
@@ -132,4 +133,59 @@ async fn database_with_a_shared_engine_name_still_opens_and_reports_it() {
     .await
     .unwrap();
     assert_eq!(store.shared_engine_names().await.unwrap(), ["line-a"]);
+}
+
+#[tokio::test]
+async fn an_opt_out_holds_however_the_number_was_written() {
+    let store = Store::connect_memory().await.unwrap();
+    let org = store.insert_organization("Org").await.unwrap();
+    let tenant = store.insert_tenant(org.id, "Tenant").await.unwrap();
+    // Rows as earlier versions wrote them.
+    for (recipient, opted_out) in [
+        ("+234 801-000-0001", 0),
+        ("2348010000001@s.whatsapp.net", 1),
+        ("2348010000002", 1),
+        ("+2348010000002", 0),
+        ("2348010000003", 0),
+        ("120363@g.us", 1),
+    ] {
+        sqlx::query(
+            "INSERT INTO recipient_suppressions
+             (tenant_id, recipient, opted_out, reason, created_at, updated_at)
+             VALUES (?, ?, ?, 'stop', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .bind(tenant.id.to_string())
+        .bind(recipient)
+        .bind(opted_out)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    }
+    let migration = include_str!("../migrations/20261229000012_recipient_numbers.sql");
+    let mut one = store.pool().acquire().await.unwrap();
+    sqlx::raw_sql(migration).execute(&mut *one).await.unwrap();
+    drop(one);
+
+    let rows: Vec<String> =
+        sqlx::query_scalar("SELECT recipient FROM recipient_suppressions ORDER BY recipient")
+            .fetch_all(store.pool())
+            .await
+            .unwrap();
+    let numbers = [
+        "120363@g.us",
+        "2348010000001",
+        "2348010000002",
+        "2348010000003",
+    ];
+    assert_eq!(rows, numbers);
+    for (recipient, opted_out) in [
+        ("+234 801 000 0001", true),
+        ("2348010000001@s.whatsapp.net", true),
+        ("(234) 801.000.0002", true),
+        ("2348010000003", false),
+        ("120363@g.us", true),
+    ] {
+        let found = store.recipient_is_opted_out(tenant.id, recipient).await;
+        assert_eq!(found.unwrap(), opted_out, "{recipient}");
+    }
 }
