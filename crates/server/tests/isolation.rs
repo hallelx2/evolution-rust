@@ -525,3 +525,18 @@ async fn engine_name_belongs_to_one_organisation() {
     let (status, _) = request(&fixture.app, "POST", &path, token, Some(body)).await;
     assert_eq!(status, StatusCode::CREATED);
 }
+
+#[tokio::test]
+async fn derived_engine_name_avoids_one_already_in_use() {
+    let fixture = seed().await;
+    let token = Some(fixture.overseer_b_token.as_str());
+    let (_, tenants) = request(&fixture.app, "GET", "/api/tenants", token, None).await;
+    let long = "Lagos Sales & Support ".repeat(8);
+    for name in ["Line A", long.as_str()] {
+        let body = json!({ "tenant_id": tenants[0]["id"], "name": name });
+        let (status, made) =
+            request(&fixture.app, "POST", "/api/instances", token, Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{made}");
+        assert_ne!(made["engine_name"], "line-a");
+    }
+}
