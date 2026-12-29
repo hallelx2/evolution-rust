@@ -11,6 +11,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::auth::{generate_token, hash_token, hash_token_bytes};
 use crate::coalesce::{spawn_writer, WriteOp, WRITE_QUEUE_CAPACITY};
 use crate::db::{migrate_if_needed, open_reader, open_writer, spawn_checkpointer};
+use crate::engine::EngineKind;
 use crate::error::{CoreError, Result};
 use crate::ids::{
     AuditLogId, ContactNoteId, InstanceId, OrganizationId, StagedSendId, TenantId, TokenId,
@@ -234,8 +235,14 @@ impl Store {
         name: &str,
         engine_name: &str,
     ) -> Result<WhatsAppInstance> {
-        self.insert_instance_with_kind(organization_id, tenant_id, name, engine_name, "mock")
-            .await
+        self.insert_instance_with_kind(
+            organization_id,
+            tenant_id,
+            name,
+            engine_name,
+            EngineKind::Mock,
+        )
+        .await
     }
 
     pub async fn insert_instance_with_kind(
@@ -244,7 +251,7 @@ impl Store {
         tenant_id: TenantId,
         name: &str,
         engine_name: &str,
-        engine_kind: &str,
+        engine_kind: EngineKind,
     ) -> Result<WhatsAppInstance> {
         let instance = WhatsAppInstance {
             id: InstanceId::new(),
@@ -252,7 +259,7 @@ impl Store {
             tenant_id,
             name: name.to_string(),
             engine_name: engine_name.to_string(),
-            engine_kind: engine_kind.to_string(),
+            engine_kind: engine_kind.as_str().to_string(),
             status: "unknown".to_string(),
             created_at: Utc::now(),
         };
@@ -273,6 +280,17 @@ impl Store {
         .await?;
         self.cache_instance(instance.clone());
         Ok(instance)
+    }
+
+    /// Every number runs on the server's one engine, so its record follows the
+    /// engine this server was started with. Call it before serving requests.
+    pub async fn record_engine_kind(&self, kind: EngineKind) -> Result<()> {
+        sqlx::query("UPDATE whatsapp_instances SET engine_kind = ? WHERE engine_kind <> ?")
+            .bind(kind.as_str())
+            .bind(kind.as_str())
+            .execute(&self.writer)
+            .await?;
+        Ok(())
     }
 
     pub async fn issue_token(&self, scope: AuthScope) -> Result<IssuedToken> {
@@ -697,30 +715,19 @@ impl Store {
         tenant_id: TenantId,
         name: &str,
         engine_name: &str,
-    ) -> Result<WhatsAppInstance> {
-        self.create_instance_with_kind(scope, tenant_id, name, engine_name, "mock")
-            .await
-    }
-
-    pub async fn create_instance_with_kind(
-        &self,
-        scope: AuthScope,
-        tenant_id: TenantId,
-        name: &str,
-        engine_name: &str,
-        engine_kind: &str,
+        engine_kind: EngineKind,
     ) -> Result<WhatsAppInstance> {
         if !scope.can_administer() {
             return Err(CoreError::Forbidden);
         }
         let tenant = self.get_tenant(scope, tenant_id).await?;
-        if name.trim().is_empty() || engine_name.trim().is_empty() {
-            return Err(CoreError::Invalid(
-                "instance name and engine_name are required".into(),
-            ));
+        if name.trim().is_empty() {
+            return Err(CoreError::Invalid("name is required".into()));
+        }
+        if engine_name.trim().is_empty() {
+            return Err(CoreError::Invalid("engine_name is required".into()));
         }
         validate_engine_name(engine_name.trim())?;
-        let engine_kind = normalize_engine_kind(engine_kind)?;
         match self
             .insert_instance_with_kind(
                 tenant.organization_id,
@@ -1570,17 +1577,6 @@ fn validate_engine_name(engine_name: &str) -> Result<()> {
 fn is_engine_name_taken(err: &sqlx::Error) -> bool {
     err.as_database_error()
         .is_some_and(|err| err.message().contains("engine_name is already in use"))
-}
-
-fn normalize_engine_kind(raw: &str) -> Result<&'static str> {
-    match raw.trim() {
-        "" | "mock" => Ok("mock"),
-        "evolution" => Ok("evolution"),
-        "whatsapp-rust" | "native-whatsapp-rust" => Ok("whatsapp-rust"),
-        other => Err(CoreError::Invalid(format!(
-            "engine must be evolution, whatsapp-rust, or mock, got {other}"
-        ))),
-    }
 }
 
 pub(crate) fn is_unique_violation(err: &sqlx::Error) -> bool {

@@ -124,6 +124,10 @@ struct ConnectionStateInstance {
 
 #[async_trait]
 impl WhatsAppEngine for EvolutionAdapter {
+    fn kind(&self) -> super::EngineKind {
+        super::EngineKind::Evolution
+    }
+
     async fn instance_status(&self, instance_name: &str) -> Result<InstanceStatus, EngineError> {
         let path = format!("/instance/connectionState/{instance_name}");
         let body = self.send_bytes(self.client.get(self.url(&path))).await?;

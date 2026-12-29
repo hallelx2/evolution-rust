@@ -1,4 +1,4 @@
-use evolution_core::{AuthScope, Store};
+use evolution_core::{AuthScope, EngineKind, Store};
 use sqlx::Row;
 
 #[tokio::test]
@@ -267,4 +267,32 @@ async fn upgrading_keeps_jobs_and_does_not_send_old_approvals() {
     assert_eq!(jobs.len(), 1, "only the campaign's own job");
     assert_eq!(jobs[0].recipient, "234801");
     assert!(jobs[0].campaign_id.is_some());
+}
+
+#[tokio::test]
+async fn numbers_follow_the_engine_the_server_starts_with() {
+    let store = Store::connect_memory().await.unwrap();
+    let org = store.insert_organization("Acme").await.unwrap();
+    let tenant = store.insert_tenant(org.id, "Sales").await.unwrap();
+    for (name, kind) in [
+        ("a", EngineKind::Evolution),
+        ("b", EngineKind::WhatsappRust),
+    ] {
+        store
+            .insert_instance_with_kind(org.id, tenant.id, name, name, kind)
+            .await
+            .unwrap();
+    }
+    store
+        .record_engine_kind(EngineKind::WhatsappRust)
+        .await
+        .unwrap();
+    let kinds: Vec<_> = store
+        .list_instances_unscoped()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|instance| instance.engine_kind)
+        .collect();
+    assert_eq!(kinds, ["whatsapp-rust", "whatsapp-rust"]);
 }

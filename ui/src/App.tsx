@@ -173,6 +173,7 @@ const PATH_VIEW: Record<string, View> = {
 
 export default function App() {
   const [settingUp, setSettingUp] = useState(false);
+  const [needsSetup, setNeedsSetup] = useState<boolean | null>(null);
   const [tokenInput, setTokenInput] = useState(getToken() ?? "");
   const [me, setMe] = useState<Me | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -215,8 +216,22 @@ export default function App() {
     };
   }, []);
 
+  // An empty server opens on setup: there is no token to sign in with yet.
+  function askIfNew() {
+    api
+      .needsSetup()
+      .then((isNew) => {
+        setNeedsSetup(isNew);
+        setSettingUp(isNew);
+      })
+      .catch(() => setNeedsSetup(null));
+  }
+
   useEffect(() => {
-    if (!getToken()) return;
+    if (!getToken()) {
+      askIfNew();
+      return;
+    }
     api
       .me()
       .then(async (next) => {
@@ -234,6 +249,7 @@ export default function App() {
       .catch(() => {
         setToken(null);
         setMe(null);
+        askIfNew();
       });
   }, []);
 
@@ -254,7 +270,16 @@ export default function App() {
 
   async function login(event: FormEvent) {
     event.preventDefault();
-    await signIn(tokenInput.trim());
+    const token = tokenInput.trim();
+    if (!token.startsWith("evr_")) {
+      setError(
+        needsSetup === false
+          ? "That is not a sign-in token. Tokens start with evr_. The setup secret from .env only works once, and this server is already set up."
+          : "That is not a sign-in token. Tokens start with evr_. If this is the setup secret from .env, use “New server? Set it up” below.",
+      );
+      return;
+    }
+    await signIn(token);
   }
 
   async function signIn(token: string) {
@@ -263,6 +288,8 @@ export default function App() {
     try {
       const next = await api.me();
       setMe(next);
+      setNeedsSetup(false);
+      setSettingUp(false);
       setTenants(await api.tenants());
     } catch (err) {
       setToken(null);
@@ -283,11 +310,12 @@ export default function App() {
           <>
         <h1 className="mt-3 text-2xl font-semibold">Sign in</h1>
         <p className="mt-2 text-sm text-[var(--text-2)]">
-          Paste a scoped bearer token to open the control plane.
+          Paste your token. It starts with <code className="mono">evr_</code> and was shown once,
+          when this server was set up or the token was issued.
         </p>
         <form onSubmit={login} className="mt-8 space-y-4">
           <label className="block text-sm text-[var(--text-2)]">
-            Bearer token
+            Sign-in token
             <input
               value={tokenInput}
               onChange={(event) => setTokenInput(event.target.value)}
@@ -304,13 +332,18 @@ export default function App() {
             Continue
           </button>
         </form>
-        <button
-          type="button"
-          onClick={() => setSettingUp(true)}
-          className="mt-6 text-left text-sm text-[var(--text-2)] underline"
-        >
-          New server? Set it up
-        </button>
+        {needsSetup === false ? null : (
+          <button
+            type="button"
+            onClick={() => {
+              setError(null);
+              setSettingUp(true);
+            }}
+            className="mt-6 text-left text-sm text-[var(--text-2)] underline"
+          >
+            New server? Set it up
+          </button>
+        )}
           </>
         )}
       </main>
@@ -2404,50 +2437,67 @@ function PairModal({
 }) {
   const [tenantId, setTenantId] = useState(tenants[0]?.id ?? "");
   const [name, setName] = useState("");
-  const [engine, setEngine] = useState("evolution");
+  const [nameError, setNameError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
+    setError(null);
+    if (!name.trim()) {
+      setNameError("Give this number a name.");
+      return;
+    }
+    setBusy(true);
     try {
-      const instance = await api.createInstance({ tenant_id: tenantId, name, engine });
+      const instance = await api.createInstance({ tenant_id: tenantId, name: name.trim() });
       onCreated(instance);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unable to pair number");
+      setBusy(false);
     }
   }
 
   return (
     <Modal title="Pair number" onClose={onClose}>
       <form onSubmit={submit} className="space-y-3">
-        <select
-          value={tenantId}
-          onChange={(event) => setTenantId(event.target.value)}
-          className="input w-full border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-sm"
-        >
-          {tenants.map((tenant) => (
-            <option key={tenant.id} value={tenant.id}>
-              {tenant.name}
-            </option>
-          ))}
-        </select>
-        <input
-          value={name}
-          onChange={(event) => setName(event.target.value)}
-          className="input w-full border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-sm"
-          placeholder="Display name"
-        />
-        <select
-          value={engine}
-          onChange={(event) => setEngine(event.target.value)}
-          className="input w-full border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-sm"
-        >
-          <option value="evolution">evolution</option>
-          <option value="whatsapp-rust">whatsapp-rust</option>
-        </select>
+        <label className="block text-sm text-[var(--text-2)]">
+          Team or client
+          <select
+            value={tenantId}
+            onChange={(event) => setTenantId(event.target.value)}
+            className="input mt-2 w-full border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-sm"
+          >
+            {tenants.map((tenant) => (
+              <option key={tenant.id} value={tenant.id}>
+                {tenant.name}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="block text-sm text-[var(--text-2)]">
+          Display name
+          <input
+            value={name}
+            onChange={(event) => {
+              setName(event.target.value);
+              setNameError(null);
+            }}
+            aria-invalid={nameError !== null}
+            aria-describedby={nameError ? "pair-name-error" : undefined}
+            autoFocus
+            className="input mt-2 w-full border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-sm"
+            placeholder="Sales phone"
+          />
+        </label>
+        {nameError ? (
+          <p id="pair-name-error" role="alert" className="text-sm text-[var(--red)]">
+            {nameError}
+          </p>
+        ) : null}
         {error ? <ErrorState message={error} /> : null}
-        <button className="btn bg-[var(--accent)] px-3 py-2 text-sm font-semibold text-[var(--accent-ink)]">
-          Create and show QR
+        <button disabled={busy} className="btn bg-[var(--accent)] px-3 py-2 text-sm font-semibold text-[var(--accent-ink)]">
+          {busy ? "Creating…" : "Create and show QR"}
         </button>
       </form>
     </Modal>

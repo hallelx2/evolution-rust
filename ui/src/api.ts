@@ -275,6 +275,8 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 }
 
 export const api = {
+  needsSetup: () =>
+    request<{ needs_setup: boolean }>("/api/bootstrap").then((state) => state.needs_setup),
   bootstrap: (body: { secret: string; organization_name: string; tenant_name: string }) =>
     request<{ overseer_token: string }>("/api/bootstrap", {
       method: "POST",
@@ -288,7 +290,6 @@ export const api = {
   createInstance: (body: {
     tenant_id?: string;
     name: string;
-    engine: string;
     engine_name?: string;
   }) =>
     request<Instance>("/api/instances", {

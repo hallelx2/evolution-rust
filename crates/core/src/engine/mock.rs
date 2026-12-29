@@ -103,6 +103,10 @@ impl MockEngine {
 
 #[async_trait]
 impl WhatsAppEngine for MockEngine {
+    fn kind(&self) -> super::EngineKind {
+        super::EngineKind::Mock
+    }
+
     async fn instance_status(&self, instance_name: &str) -> Result<InstanceStatus, EngineError> {
         let guard = self.inner.lock();
         let data = guard

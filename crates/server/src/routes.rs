@@ -42,7 +42,7 @@ pub fn api_router() -> Router<AppState> {
 pub fn public_router() -> Router<AppState> {
     Router::new()
         .route("/health", get(health))
-        .route("/api/bootstrap", post(bootstrap))
+        .route("/api/bootstrap", get(setup_state).post(bootstrap))
         .route("/mcp", get(mcp_method_not_allowed))
         .route("/mcp/", get(mcp_method_not_allowed))
 }
@@ -189,7 +189,13 @@ async fn create_instance(
     let tenant_id = parse_tenant_id(&tenant_id)?;
     let instance = state
         .store
-        .create_instance(auth.scope, tenant_id, &body.name, &body.engine_name)
+        .create_instance(
+            auth.scope,
+            tenant_id,
+            &body.name,
+            &body.engine_name,
+            state.engine.kind(),
+        )
         .await?;
     state.engine_ready(&instance.engine_name).await;
     state
@@ -494,6 +500,17 @@ struct BootstrapResponse {
     tenant: Tenant,
     overseer_token: String,
     tenant_token: String,
+}
+
+#[derive(Serialize)]
+struct SetupState {
+    needs_setup: bool,
+}
+
+/// Public: the sign-in page asks this before anyone has a token.
+async fn setup_state(State(state): State<AppState>) -> ApiResult<Json<SetupState>> {
+    let needs_setup = state.store.organization_count().await? == 0;
+    Ok(Json(SetupState { needs_setup }))
 }
 
 async fn bootstrap(
