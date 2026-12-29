@@ -275,6 +275,11 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 }
 
 export const api = {
+  bootstrap: (body: { secret: string; organization_name: string; tenant_name: string }) =>
+    request<{ overseer_token: string }>("/api/bootstrap", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   me: () => request<Me>("/api/me"),
   file: (messageId: string) => requestFile(`/api/inbound-messages/${messageId}/media`),
   organization: () => request<Organization>("/api/organization"),

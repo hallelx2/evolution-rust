@@ -7,6 +7,7 @@ use evolution_core::{
     SendTextRequest, SentMessage, Tenant, TenantId, WhatsAppInstance,
 };
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 
 use crate::error::{ApiError, ApiResult};
 use crate::AppState;
@@ -503,7 +504,7 @@ async fn bootstrap(
         .bootstrap_secret
         .as_deref()
         .ok_or_else(ApiError::not_found)?;
-    if body.secret != expected {
+    if !bool::from(body.secret.as_bytes().ct_eq(expected.as_bytes())) {
         return Err(ApiError::unauthorized());
     }
     if state.store.organization_count().await? > 0 {

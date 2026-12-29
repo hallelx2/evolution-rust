@@ -1,0 +1,8 @@
+*
+!Cargo.toml
+!Cargo.lock
+!LICENSE
+!crates/core
+!crates/server
+!ui/dist
+!docker/build.sh
