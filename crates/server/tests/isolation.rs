@@ -500,3 +500,28 @@ async fn mock_engine_send_text_is_deterministic() {
         .unwrap();
     assert_eq!(messages.len(), 1);
 }
+
+#[tokio::test]
+async fn engine_name_belongs_to_one_organisation() {
+    let fixture = seed().await;
+    let token = Some(fixture.overseer_b_token.as_str());
+    let (_, tenants) = request(&fixture.app, "GET", "/api/tenants", token, None).await;
+    let path = format!(
+        "/api/tenants/{}/instances",
+        tenants[0]["id"].as_str().unwrap()
+    );
+    // Same name as organisation A's line: it would open A's WhatsApp session.
+    for taken in ["line-a", "LINE-A"] {
+        let body = json!({ "name": "Mine", "engine_name": taken });
+        let (status, _) = request(&fixture.app, "POST", &path, token, Some(body)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{taken}");
+    }
+    for unsafe_name in ["../line-a", "a/b", "a?x=1", "a b", "é"] {
+        let body = json!({ "name": "Mine", "engine_name": unsafe_name });
+        let (status, _) = request(&fixture.app, "POST", &path, token, Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{unsafe_name}");
+    }
+    let body = json!({ "name": "Mine", "engine_name": "org-b_line2" });
+    let (status, _) = request(&fixture.app, "POST", &path, token, Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED);
+}

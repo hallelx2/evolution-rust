@@ -32,7 +32,8 @@ async fn fresh_sqlite_applies_timestamped_migrations_in_order() {
             20261226000006,
             20261229000007,
             20261229000008,
-            20261229000009
+            20261229000009,
+            20261229000010
         ]
     );
 
@@ -108,4 +109,26 @@ async fn rotated_webhook_secrets_leave_the_instance_cache_immediately() {
         .unwrap();
     let rotated = store.webhook_instance_auth(instance.id).await.unwrap();
     assert_eq!(rotated.secret.as_deref(), Some("whsec_second"));
+}
+
+#[tokio::test]
+async fn database_with_a_shared_engine_name_still_opens_and_reports_it() {
+    let store = Store::connect_memory().await.unwrap();
+    let trigger = "DROP TRIGGER whatsapp_instances_engine_name_owner";
+    sqlx::query(trigger).execute(store.pool()).await.unwrap();
+    for name in ["Org A", "Org B"] {
+        let org = store.insert_organization(name).await.unwrap();
+        let tenant = store.insert_tenant(org.id, "Tenant").await.unwrap();
+        store
+            .insert_instance(org.id, tenant.id, "Line", "line-a")
+            .await
+            .unwrap();
+    }
+    sqlx::raw_sql(include_str!(
+        "../migrations/20261229000010_engine_name_owner.sql"
+    ))
+    .execute(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(store.shared_engine_names().await.unwrap(), ["line-a"]);
 }

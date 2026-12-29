@@ -14,6 +14,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite:evolution.db?mode=rwc".into());
     let bind_addr = std::env::var("BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let store = Store::connect(&database_url).await?;
+    for name in store.shared_engine_names().await? {
+        tracing::error!(
+            engine_name = name,
+            "two organisations share this WhatsApp session; give one of them a new instance"
+        );
+    }
     let selection = engine_from_env().await.map_err(|err| err.to_string())?;
     let mut state = AppState::from_selection(store.clone(), selection);
     if let Some(mock) = &state.mock_engine {
