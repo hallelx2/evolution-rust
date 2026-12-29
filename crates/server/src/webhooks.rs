@@ -95,6 +95,7 @@ async fn receive_evolution_webhook(
 
     if inserted > 0 {
         state.deliveries.notify_one();
+        state.automations.notify_one();
     }
 
     Ok((

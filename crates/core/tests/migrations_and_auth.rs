@@ -37,6 +37,7 @@ async fn fresh_sqlite_applies_timestamped_migrations_in_order() {
             20261229000011,
             20261229000012,
             20261229000013,
+            20261229000014,
         ]
     );
 
@@ -249,6 +250,12 @@ async fn upgrading_keeps_jobs_and_does_not_send_old_approvals() {
     sqlx::raw_sql(&seed).execute(&mut *one).await.unwrap();
     let migration = include_str!("../migrations/20261229000013_staged_send_jobs.sql");
     sqlx::raw_sql(migration).execute(&mut *one).await.unwrap();
+    sqlx::raw_sql("DROP TABLE automation_queue; DROP TABLE automation_rules;")
+        .execute(&mut *one)
+        .await
+        .unwrap();
+    let next = include_str!("../migrations/20261229000014_automations.sql");
+    sqlx::raw_sql(next).execute(&mut *one).await.unwrap();
     drop(one);
 
     let kept = store.list_staged_sends(scope, None).await.unwrap();

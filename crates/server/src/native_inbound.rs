@@ -12,6 +12,7 @@ use tokio::sync::Notify;
 pub(crate) struct StoreSink {
     pub(crate) store: Store,
     pub(crate) deliveries: Arc<Notify>,
+    pub(crate) automations: Arc<Notify>,
 }
 
 #[async_trait]
@@ -34,6 +35,7 @@ impl InboundSink for StoreSink {
         }))
         .await?;
         self.deliveries.notify_one();
+        self.automations.notify_one();
         Ok(())
     }
 }

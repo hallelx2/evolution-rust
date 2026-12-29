@@ -260,13 +260,14 @@ async fn apply_inbound(
         created_at,
     };
     queue_deliveries(conn, &message).await?;
+    crate::automation::queue_message(conn, &message).await?;
     Ok(InsertInboundResult {
         message,
         inserted: true,
     })
 }
 
-async fn apply_audit(
+pub(crate) async fn apply_audit(
     conn: &mut sqlx::sqlite::SqliteConnection,
     entry: &AuditLog,
     details_json: &str,

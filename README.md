@@ -12,7 +12,7 @@ pluggable `WhatsAppEngine`. The default local engine is an in-memory mock.
 Production deployments typically proxy an existing Evolution API process, or
 compile the feature-flagged native `whatsapp-rust` 0.9 adapter.
 
-The release binary is about 11 MB and already contains the eight-view
+The release binary is about 11 MB and already contains the nine-view
 Overseer SPA. Node is required only to rebuild `ui/`; the deployed process
 is the Rust binary plus SQLite.
 
@@ -226,9 +226,10 @@ non-empty database returns conflict.
 
 Outbound agent traffic is draft-gated by default. MCP `stage_send` and the
 inbox `POST /api/instances/{id}/stage-send` write a `staged_sends` row in
-`draft` and do not call the engine. A live MCP send happens only when the
-instance has `instance_auto_send_policies.auto_send_policy` enabled. There
-is no HTTP route that flips that flag; tests set it through the store.
+`draft` and do not call the engine. A live MCP send needs an administrator
+token and auto-send switched on for the number
+(`PUT /api/instances/{id}/auto-send`, or the Automations view). An agent
+token's message is a draft either way.
 
 The Approvals view unifies three queues:
 
@@ -474,10 +475,10 @@ Rate-limit defaults stored per instance (`RateLimitDefaults`):
 The live worker delay path uses `BurstRestConfig`, not the stored jitter
 pair.
 
-### Embedded eight-view Overseer UI
+### Embedded nine-view Overseer UI
 
 The SPA is compiled from `ui/` and served from `/` plus client routes
-(`/inbox`, `/approvals`, `/campaigns`, `/calendar`, `/safety`, `/access`,
+(`/inbox`, `/automations`, `/approvals`, `/campaigns`, `/calendar`, `/safety`, `/access`,
 `/audit`). Sign-in is a scoped bearer token stored in `localStorage`
 (`overseer.token`). Dark/light mode persists as `overseer.theme`.
 `Cmd+K` / `Ctrl+K` opens the view palette.
@@ -486,6 +487,7 @@ The SPA is compiled from `ui/` and served from `/` plus client routes
 |---|---|---|
 | Fleet Overview | `/` | Connected numbers, warm-up caps, 24h heartbeat, QR pairing, pause/resume, breaker reset |
 | Unified Inbox | `/inbox` | Threads across numbers, inbound messages, draft-gated replies, opt-out/cooldown lock |
+| Automations | `/automations` | Rules on incoming messages, auto-send for each number |
 | Approvals Queue | `/approvals` | Staged sends, submitted campaigns, drafted calendar slots, risk meters, approve / request-edit / reject |
 | Outreach Campaigns | `/campaigns` | Create drafts, recipients, spintax sequences, submit / approve / schedule / pause / resume |
 | Content Calendar | `/calendar` | Week and month slots, draft, approve, reschedule |
@@ -765,6 +767,56 @@ time and never more than 500. For the next page, pass the last row's id as
 | `POST` | `/api/calendar/slots/{slot_id}/approve` | Approve a drafted slot and enqueue its outbound job |
 | `POST` | `/api/calendar/slots/{slot_id}/reschedule` | `{ "scheduled_at": RFC3339 }` |
 
+### Automations
+
+| Method | Path | Notes |
+|---|---|---|
+| `GET` `POST` | `/api/automations` | List / create. An Overseer token names the `tenant_id` |
+| `GET` `PUT` `DELETE` | `/api/automations/{rule_id}` | Read / replace / delete |
+| `GET` `PUT` | `/api/instances/{instance_id}/auto-send` | `{ "enabled": true }` lets rule replies and administrator MCP sends skip approval |
+
+Administrators only, except reading the auto-send flag. A tenant can have
+100 rules.
+
+```json
+{
+  "name": "Closed",
+  "instance_id": null,
+  "when": [{ "type": "out_of_hours", "open": 9, "close": 17,
+             "timezone": "Africa/Lagos", "days": ["mon", "tue", "wed", "thu", "fri"] }],
+  "then": [{ "type": "reply", "text": "We open at nine." }]
+}
+```
+
+Every entry in `when` must hold:
+
+| `type` | Fields |
+|---|---|
+| `keyword` | `words`; matches whole words or phrases, ignoring case. `whole_message` for STOP |
+| `regex` | `pattern` |
+| `first_contact` | none; nothing was sent or received in the chat before |
+| `out_of_hours` | `open`, `close` (hours, 0 to 23), `timezone`, `days` (empty is every day) |
+
+| `then` | Fields |
+|---|---|
+| `reply` | `text`; sent word for word |
+| `opt_out` | none; runs before any reply |
+| `note` | `text`; added to the contact's notes |
+| `notify` | `subscription_id`; an `automation.matched` event for that subscriber |
+
+A reply is a draft unless auto-send is on. It stays a draft when the number is
+paused or the message is over ten minutes old. A sent one goes through the
+outbound worker, so it waits for quiet hours to end. No reply is written when
+the contact opted out, is in cooldown (counted from your last message,
+whoever wrote it), or already has an automatic reply waiting.
+
+Rules never see your own messages, groups or broadcasts. A chat gets at most
+three automatic replies in 24 hours, even with no cooldown, so two bots
+cannot keep each other talking. Each message is acted on once: it is queued
+in the transaction that stores it, and everything the rules do commits with
+its removal. Every action, and every reply held back, is in the audit log as
+`automation.run`.
+
 ### Access, tokens, webhooks
 
 | Method | Path | Notes |
@@ -784,7 +836,8 @@ possible, insert unique `(instance_id, provider_message_id)` rows through
 the durable write coalescer, and queue one delivery per tenant subscription
 in the same transaction.
 
-Deliveries POST a normalized `messages.upsert` payload. Each subscriber has
+Deliveries POST a normalized `messages.upsert` payload, or an
+`automation.matched` one when a rule notifies the subscriber. Each subscriber has
 its own lane, so a slow one delays only itself. A failed delivery is retried
 after 5 s, 30 s, 2 min, 10 min, 1 h and 6 h, then marked `failed`. Delivery
 is at least once: a repeat carries the same `id`, so receivers should drop
@@ -850,11 +903,9 @@ product surfaces on `main`.
   or phone number, stores incoming messages before it acknowledges them, and
   sends every chat action. No long run against a real number has been
   recorded (#32), and incoming files are not kept yet (#35).
-- **Incoming-message automations and a plugin layer** on top of the
-  tenant-scoped HMAC webhook router. Today, accepted `messages.upsert`
-  events are stored, shown in the inbox, and fanned out to tenant
-  subscription URLs. There is no plugin registry, rule engine, or
-  automation runner on that path.
+- **A plugin layer.** Rules act on incoming messages and webhooks carry them
+  to other services, but there is no registry for code that runs inside the
+  process.
 
 ## Persistence notes
 

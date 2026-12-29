@@ -2,6 +2,7 @@
 
 pub mod anti_ban;
 pub mod auth;
+pub mod automation;
 pub mod calendar;
 mod coalesce;
 mod db;
@@ -21,6 +22,7 @@ pub use anti_ban::{
     PatternMatchConfig, PatternVerdict, RecentSend,
 };
 pub use auth::{generate_token, hash_token, hash_token_bytes};
+pub use automation::{Action, AutomationRule, Condition, Day, RuleInput};
 pub use calendar::{CalendarSlot, CalendarSlotStatus, PlanSlotInput};
 pub use engine::{
     select_engine_from_env, Chat, EngineError, EngineKind, EngineSelection, EvolutionAdapter,
@@ -31,9 +33,9 @@ pub use engine::{
 };
 pub use error::{CoreError, Result};
 pub use ids::{
-    AuditLogId, CalendarSlotId, CampaignId, CampaignRecipientId, CampaignStepId, ContactNoteId,
-    InboundMessageId, InstanceId, OrganizationId, OutboundJobId, StagedSendId, TenantId, TokenId,
-    WebhookDeliveryId, WebhookSubscriptionId,
+    AuditLogId, AutomationRuleId, CalendarSlotId, CampaignId, CampaignRecipientId, CampaignStepId,
+    ContactNoteId, InboundMessageId, InstanceId, OrganizationId, OutboundJobId, StagedSendId,
+    TenantId, TokenId, WebhookDeliveryId, WebhookSubscriptionId,
 };
 pub use inbox::{
     DueDelivery, InboundFilter, InboundMessage, InsertInboundResult, NewInboundMessage,

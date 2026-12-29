@@ -585,7 +585,7 @@ fn require_admin(auth: &AuthContext) -> ApiResult<()> {
     }
 }
 
-fn resolve_tenant(auth: &AuthContext, requested: Option<&str>) -> ApiResult<TenantId> {
+pub(crate) fn resolve_tenant(auth: &AuthContext, requested: Option<&str>) -> ApiResult<TenantId> {
     match (auth.scope.tenant_id(), requested) {
         (Some(scoped), Some(raw)) => {
             let parsed = parse_tenant_id(raw)?;

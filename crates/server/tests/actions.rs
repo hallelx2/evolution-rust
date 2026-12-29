@@ -221,6 +221,10 @@ async fn agents_and_other_tenants_can_send_nothing() {
             assert!(answer["error"].is_object(), "{tool}: {answer}");
         }
     }
+    // With auto-send on, an agent's own message is still only a draft.
+    let message = json!({ "to": TO, "text": "hi" });
+    let staged = fixture.tool(&fixture.agent, "stage_send", message).await;
+    assert!(staged.to_string().contains("draft"), "{staged}");
     let (status, _) = fixture
         .call(&fixture.other_tenant, "GET", "groups", Value::Null)
         .await;
