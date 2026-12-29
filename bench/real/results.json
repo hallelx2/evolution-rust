@@ -1,0 +1,28 @@
+{
+  "evolution_api": {
+    "cold_start_s": 33.35214128500229,
+    "size_mb": 2227.558727,
+    "idle_mb": 243.576832,
+    "stored_per_s": 56.86447705480897,
+    "ingest_p99_ms": 932.155135,
+    "cpu_ms_per_message": 94.83867850000001,
+    "status_per_s": 2245.905037555061,
+    "status_p99_ms": 44.830842000000004,
+    "send_per_s": 307.52620923831876,
+    "send_p99_ms": 288.330481,
+    "busy_mb": 515.919872
+  },
+  "evolution_rust": {
+    "cold_start_s": 0.01278062100027455,
+    "size_mb": 10.862072,
+    "idle_mb": 12.14464,
+    "stored_per_s": 425.5281984027632,
+    "ingest_p99_ms": 158.879081,
+    "cpu_ms_per_message": 1.4699999999999998,
+    "status_per_s": 25110.775716245174,
+    "status_p99_ms": 4.143457,
+    "send_per_s": 634.7431697981189,
+    "send_p99_ms": 134.574925,
+    "busy_mb": 32.591872
+  }
+}
