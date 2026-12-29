@@ -1134,6 +1134,7 @@ impl Store {
             created_at: now,
             updated_at: now,
             edit_note: None,
+            error: None,
         };
         sqlx::query(
             "INSERT INTO staged_sends
@@ -1163,7 +1164,7 @@ impl Store {
     ) -> Result<StagedSend> {
         let row = sqlx::query(
             "SELECT id, organization_id, tenant_id, instance_id, to_jid, body, status,
-                    created_by_token_id, created_at, updated_at, edit_note
+                    created_by_token_id, created_at, updated_at, edit_note, error
              FROM staged_sends WHERE id = ?",
         )
         .bind(staged_id.to_string())
@@ -1197,7 +1198,7 @@ impl Store {
             ) => {
                 sqlx::query(
                     "SELECT id, organization_id, tenant_id, instance_id, to_jid, body, status,
-                            created_by_token_id, created_at, updated_at, edit_note
+                            created_by_token_id, created_at, updated_at, edit_note, error
                      FROM staged_sends
                      WHERE organization_id = ? AND tenant_id = ? AND status = ?
                      ORDER BY created_at",
@@ -1222,7 +1223,7 @@ impl Store {
             ) => {
                 sqlx::query(
                     "SELECT id, organization_id, tenant_id, instance_id, to_jid, body, status,
-                            created_by_token_id, created_at, updated_at, edit_note
+                            created_by_token_id, created_at, updated_at, edit_note, error
                      FROM staged_sends
                      WHERE organization_id = ? AND tenant_id = ?
                      ORDER BY created_at",
@@ -1235,7 +1236,7 @@ impl Store {
             (AuthScope::Overseer { organization_id }, Some(status)) => {
                 sqlx::query(
                     "SELECT id, organization_id, tenant_id, instance_id, to_jid, body, status,
-                            created_by_token_id, created_at, updated_at, edit_note
+                            created_by_token_id, created_at, updated_at, edit_note, error
                      FROM staged_sends
                      WHERE organization_id = ? AND status = ?
                      ORDER BY created_at",
@@ -1248,7 +1249,7 @@ impl Store {
             (AuthScope::Overseer { organization_id }, None) => {
                 sqlx::query(
                     "SELECT id, organization_id, tenant_id, instance_id, to_jid, body, status,
-                            created_by_token_id, created_at, updated_at, edit_note
+                            created_by_token_id, created_at, updated_at, edit_note, error
                      FROM staged_sends
                      WHERE organization_id = ?
                      ORDER BY created_at",
@@ -1302,37 +1303,57 @@ impl Store {
         self.get_staged_send(scope, staged_id).await
     }
 
-    pub async fn set_staged_send_status(
+    /// Approve a draft and queue it in one write, so neither happens alone
+    /// and a second approval cannot queue it twice.
+    pub async fn approve_staged_send(
         &self,
         scope: AuthScope,
         staged_id: StagedSendId,
-        from: StagedSendStatus,
-        to: StagedSendStatus,
     ) -> Result<StagedSend> {
-        let staged = self.get_staged_send(scope, staged_id).await?;
-        if staged.status != from {
-            return Err(CoreError::Conflict(format!(
-                "staged send is {}, expected {}",
-                staged.status.as_str(),
-                from.as_str()
-            )));
+        self.decide_staged_send(scope, staged_id, true).await
+    }
+
+    /// Reject a draft, or clear one that could not be sent.
+    pub async fn reject_staged_send(
+        &self,
+        scope: AuthScope,
+        staged_id: StagedSendId,
+    ) -> Result<StagedSend> {
+        self.decide_staged_send(scope, staged_id, false).await
+    }
+
+    async fn decide_staged_send(
+        &self,
+        scope: AuthScope,
+        staged_id: StagedSendId,
+        approve: bool,
+    ) -> Result<StagedSend> {
+        if !scope.can_administer() {
+            return Err(CoreError::Forbidden);
         }
-        let result = sqlx::query(
-            "UPDATE staged_sends SET status = ?, updated_at = ?
-             WHERE id = ? AND tenant_id = ? AND status = ?",
-        )
-        .bind(to.as_str())
+        let staged = self.get_staged_send(scope, staged_id).await?;
+        let mut tx = self.writer.begin().await?;
+        let updated = sqlx::query(if approve {
+            "UPDATE staged_sends SET status = 'approved', updated_at = ?
+             WHERE id = ? AND status = 'draft'"
+        } else {
+            "UPDATE staged_sends SET status = 'rejected', updated_at = ?
+             WHERE id = ? AND status IN ('draft', 'failed')"
+        })
         .bind(Utc::now().to_rfc3339())
         .bind(staged.id.to_string())
-        .bind(staged.tenant_id.to_string())
-        .bind(from.as_str())
-        .execute(&self.writer)
+        .execute(&mut *tx)
         .await?;
-        if result.rows_affected() == 0 {
-            return Err(CoreError::Conflict(
-                "staged send status changed concurrently".into(),
-            ));
+        if updated.rows_affected() == 0 {
+            return Err(CoreError::Conflict(format!(
+                "staged send is {}, expected draft",
+                staged.status.as_str()
+            )));
         }
+        if approve {
+            crate::outreach::queue_staged_send(&mut tx, &staged).await?;
+        }
+        tx.commit().await?;
         self.get_staged_send(scope, staged_id).await
     }
 
@@ -1453,6 +1474,7 @@ fn staged_send_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<StagedSend> {
         created_at: parse_time(row.try_get::<String, _>("created_at")?)?,
         updated_at: parse_time(row.try_get::<String, _>("updated_at")?)?,
         edit_note: row.try_get("edit_note").ok().flatten(),
+        error: row.try_get("error")?,
     })
 }
 

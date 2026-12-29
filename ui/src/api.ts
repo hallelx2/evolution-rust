@@ -148,6 +148,7 @@ export type Approval = {
   instance_id?: string | null;
   body?: string | null;
   to_jid?: string | null;
+  error?: string | null;
 };
 export type ApprovalDetail = {
   id: string;
@@ -158,6 +159,7 @@ export type ApprovalDetail = {
   body?: string | null;
   to_jid?: string | null;
   instance_id?: string | null;
+  error?: string | null;
   spintax_preview?: string | null;
   variants?: string[];
   warmup_day?: number | null;

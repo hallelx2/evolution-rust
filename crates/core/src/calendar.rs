@@ -476,7 +476,7 @@ impl Store {
     ) -> Result<Vec<OutboundJob>> {
         let rows = sqlx::query(
             "SELECT id, organization_id, tenant_id, instance_id, campaign_id, calendar_slot_id,
-                    step_id, recipient, body, idempotency_key, status, claimed_at, claimed_by,
+                    staged_send_id, step_id, recipient, body, idempotency_key, status, claimed_at, claimed_by,
                     provider_message_id, last_error, attempt_count, created_at, updated_at
              FROM outbound_jobs WHERE tenant_id = ? AND calendar_slot_id = ?",
         )

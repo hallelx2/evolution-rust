@@ -508,7 +508,7 @@ impl Store {
     ) -> Result<Vec<String>> {
         let rows = sqlx::query(
             "SELECT body FROM outbound_jobs
-             WHERE instance_id = ? AND id != ?
+             WHERE instance_id = ? AND id != ? AND staged_send_id IS NULL
                AND status IN ('pending', 'claimed', 'sending')",
         )
         .bind(instance_id.to_string())

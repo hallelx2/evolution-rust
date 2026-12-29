@@ -7,9 +7,9 @@ use sqlx::Row;
 use crate::error::{CoreError, Result};
 use crate::ids::{
     CampaignId, CampaignRecipientId, CampaignStepId, InstanceId, OrganizationId, OutboundJobId,
-    TenantId,
+    StagedSendId, TenantId,
 };
-use crate::models::AuthScope;
+use crate::models::{AuthScope, StagedSend};
 use crate::store::{is_unique_violation, parse_id, parse_time, Store};
 
 /// `draft -> approved -> scheduled -> sending -> paused -> completed`, with
@@ -146,6 +146,7 @@ pub struct OutboundJob {
     pub instance_id: InstanceId,
     pub campaign_id: Option<CampaignId>,
     pub calendar_slot_id: Option<crate::ids::CalendarSlotId>,
+    pub staged_send_id: Option<StagedSendId>,
     pub step_id: String,
     pub recipient: String,
     pub body: String,
@@ -983,7 +984,7 @@ impl Store {
     ) -> Result<Vec<OutboundJob>> {
         let rows = sqlx::query(
             "SELECT id, organization_id, tenant_id, instance_id, campaign_id, calendar_slot_id,
-                    step_id, recipient, body, idempotency_key, status, claimed_at, claimed_by,
+                    staged_send_id, step_id, recipient, body, idempotency_key, status, claimed_at, claimed_by,
                     provider_message_id, last_error, attempt_count, created_at, updated_at
              FROM outbound_jobs WHERE tenant_id = ? AND campaign_id = ?
              ORDER BY created_at",
@@ -998,6 +999,7 @@ impl Store {
     /// Pending jobs whose parent is approved and whose time has come, at most
     /// `per_instance` for each number so one busy number cannot hide another.
     /// Recipients in cooldown sort last so they cannot hide ready ones.
+    /// Replies go before campaigns: someone is waiting for them.
     pub async fn list_claimable_jobs(
         &self,
         per_instance: i64,
@@ -1009,15 +1011,24 @@ impl Store {
                 SELECT j.*, ROW_NUMBER() OVER (
                     PARTITION BY j.instance_id
                     ORDER BY
-                        CASE WHEN p.last_outbound_at IS NOT NULL
+                        CASE WHEN j.staged_send_id IS NOT NULL AND EXISTS (
+                                SELECT 1 FROM inbound_messages m
+                                WHERE m.instance_id = j.instance_id
+                                  AND m.chat_id IN (j.recipient, j.recipient || '@s.whatsapp.net')
+                                  AND m.from_me = 0
+                                  AND m.created_at > p.last_outbound_at)
+                             THEN 0
+                             WHEN p.last_outbound_at IS NOT NULL
                               AND unixepoch(p.last_outbound_at)
                                   + COALESCE(r.min_recipient_cooldown_secs, 0) > unixepoch(?1)
                              THEN 1 ELSE 0 END,
+                        j.staged_send_id IS NULL,
                         j.created_at, j.step_index, j.id
                 ) AS place
                 FROM outbound_jobs j
                 LEFT JOIN campaigns c ON c.id = j.campaign_id
                 LEFT JOIN content_calendar_slots s ON s.id = j.calendar_slot_id
+                LEFT JOIN staged_sends g ON g.id = j.staged_send_id
                 LEFT JOIN instance_rate_limits r ON r.instance_id = j.instance_id
                 LEFT JOIN recipient_suppressions p
                     ON p.tenant_id = j.tenant_id AND p.recipient = j.recipient
@@ -1028,6 +1039,7 @@ impl Store {
                         OR (j.calendar_slot_id IS NOT NULL
                             AND s.status IN ('approved', 'queued')
                             AND s.scheduled_at <= ?1)
+                        OR g.status = 'approved'
                   )
                   AND (r.instance_id IS NULL OR (r.paused = 0 AND r.circuit_open = 0))
                   AND NOT EXISTS (
@@ -1039,7 +1051,7 @@ impl Store {
                   )
              )
              SELECT id, organization_id, tenant_id, instance_id, campaign_id, calendar_slot_id,
-                    step_id, recipient, body, idempotency_key, status, claimed_at, claimed_by,
+                    staged_send_id, step_id, recipient, body, idempotency_key, status, claimed_at, claimed_by,
                     provider_message_id, last_error, attempt_count, created_at, updated_at
              FROM ready WHERE place <= ?2
              ORDER BY place, created_at",
@@ -1077,6 +1089,10 @@ impl Store {
                           AND s.tenant_id = outbound_jobs.tenant_id
                           AND s.status IN ('approved', 'queued')
                     ))
+                    OR EXISTS (
+                        SELECT 1 FROM staged_sends g
+                        WHERE g.id = outbound_jobs.staged_send_id AND g.status = 'approved'
+                    )
                )
                AND NOT EXISTS (
                     SELECT 1 FROM instance_rate_limits r
@@ -1128,6 +1144,10 @@ impl Store {
                         SELECT 1 FROM content_calendar_slots s
                         WHERE s.id = outbound_jobs.calendar_slot_id
                           AND s.status IN ('approved', 'queued')
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM staged_sends g
+                        WHERE g.id = outbound_jobs.staged_send_id AND g.status = 'approved'
                     )
                )",
         )
@@ -1724,6 +1744,26 @@ impl Store {
         Ok(now < last + Duration::seconds(cooldown_secs))
     }
 
+    /// Whether this person has written since we last sent them anything. An
+    /// approved reply to them is a conversation, which the cooldown is not for.
+    pub async fn is_waiting_for_reply(&self, job: &OutboundJob) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM inbound_messages m
+                WHERE m.instance_id = ?1 AND m.chat_id IN (?2, ?2 || '@s.whatsapp.net')
+                  AND m.from_me = 0
+                  AND m.created_at > COALESCE((
+                        SELECT last_outbound_at FROM recipient_suppressions
+                        WHERE tenant_id = ?3 AND recipient = ?2), '')
+             )",
+        )
+        .bind(job.instance_id.to_string())
+        .bind(&job.recipient)
+        .bind(job.tenant_id.to_string())
+        .fetch_one(self.reader())
+        .await?)
+    }
+
     pub async fn record_recipient_outbound(
         &self,
         tenant_id: TenantId,
@@ -1763,9 +1803,38 @@ fn recipient_key(raw: &str) -> String {
     number.replace(['+', ' ', '-', '(', ')', '.'], "")
 }
 
+pub(crate) async fn queue_staged_send(
+    conn: &mut sqlx::SqliteConnection,
+    staged: &StagedSend,
+) -> Result<()> {
+    let recipient = recipient_key(&staged.to_jid);
+    let step_id = staged.id.to_string();
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "INSERT INTO outbound_jobs
+         (id, organization_id, tenant_id, instance_id, staged_send_id, step_id, recipient,
+          body, idempotency_key, status, attempt_count, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?)",
+    )
+    .bind(OutboundJobId::new().to_string())
+    .bind(staged.organization_id.to_string())
+    .bind(staged.tenant_id.to_string())
+    .bind(staged.instance_id.to_string())
+    .bind(&step_id)
+    .bind(&step_id)
+    .bind(&recipient)
+    .bind(&staged.body)
+    .bind(idempotency_key(staged.tenant_id, &recipient, &step_id))
+    .bind(&now)
+    .bind(&now)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 const JOB_SELECT: &str =
     "SELECT id, organization_id, tenant_id, instance_id, campaign_id, calendar_slot_id,
-            step_id, recipient, body, idempotency_key, status, claimed_at, claimed_by,
+            staged_send_id, step_id, recipient, body, idempotency_key, status, claimed_at, claimed_by,
             provider_message_id, last_error, attempt_count, created_at, updated_at
      FROM outbound_jobs WHERE id = ?";
 
@@ -1811,6 +1880,7 @@ fn step_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<CampaignStep> {
 pub(crate) fn job_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<OutboundJob> {
     let campaign_raw: Option<String> = row.try_get("campaign_id")?;
     let slot_raw: Option<String> = row.try_get("calendar_slot_id")?;
+    let staged_raw: Option<String> = row.try_get("staged_send_id")?;
     let claimed_raw: Option<String> = row.try_get("claimed_at")?;
     Ok(OutboundJob {
         id: parse_id(row.try_get::<String, _>("id")?)?,
@@ -1819,6 +1889,7 @@ pub(crate) fn job_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<OutboundJob>
         instance_id: parse_id(row.try_get::<String, _>("instance_id")?)?,
         campaign_id: campaign_raw.map(parse_id).transpose()?,
         calendar_slot_id: slot_raw.map(parse_id).transpose()?,
+        staged_send_id: staged_raw.map(parse_id).transpose()?,
         step_id: row.try_get("step_id")?,
         recipient: row.try_get("recipient")?,
         body: row.try_get("body")?,

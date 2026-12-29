@@ -296,6 +296,7 @@ async fn process_one_job(
             now,
         )
         .await?
+        && !(job.staged_send_id.is_some() && state.store.is_waiting_for_reply(job).await?)
     {
         return Ok(JobOutcome::Deferred);
     }
@@ -304,7 +305,11 @@ async fn process_one_job(
         return Ok(JobOutcome::NumberBlocked);
     }
 
-    let rendered_body = render_spintax(&job.body, &job.idempotency_key);
+    // A reply is sent exactly as it was approved.
+    let rendered_body = match job.staged_send_id {
+        Some(_) => job.body.clone(),
+        None => render_spintax(&job.body, &job.idempotency_key),
+    };
     if config.enforce_pattern_matchers
         && pattern_blocks_send(state, job, &rendered_body, now).await?
     {
@@ -517,7 +522,10 @@ async fn process_one_job(
         Err(err) => {
             let message = err.to_string();
             // An unconfirmed send may have been delivered: fail it, never repeat it.
-            let retry = !matches!(err, EngineError::Unconfirmed(_) | EngineError::Parse(_));
+            let retry = !matches!(
+                err,
+                EngineError::Unconfirmed(_) | EngineError::Parse(_) | EngineError::Invalid(_)
+            );
             state
                 .store
                 .mark_job_failed(job.id, job.tenant_id, &message, retry)
@@ -688,7 +696,11 @@ async fn pattern_blocks_send(
     rendered_body: &str,
     now: chrono::DateTime<Utc>,
 ) -> evolution_core::Result<bool> {
-    let config = PatternMatchConfig::default();
+    let mut config = PatternMatchConfig::default();
+    if job.staged_send_id.is_some() {
+        // Answering five people with the same words is not a broadcast.
+        config.max_similar_in_window = usize::MAX;
+    }
     let sent = state
         .store
         .list_recent_sends(job.instance_id, now - ChronoDuration::hours(6))
