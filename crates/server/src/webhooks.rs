@@ -18,8 +18,6 @@ use crate::AppState;
 
 type HmacSha256 = Hmac<Sha256>;
 
-const MAX_DELIVERY_ATTEMPTS: i64 = 3;
-
 pub fn public_router() -> Router<AppState> {
     Router::new().route(
         "/webhooks/evolution/{instance_id}",
@@ -86,10 +84,13 @@ async fn receive_evolution_webhook(
         let result = state.store.insert_inbound_message(normalized).await?;
         if result.inserted {
             inserted += 1;
-            dispatch_to_subscribers(&state, &result.message).await?;
         } else {
             duplicates += 1;
         }
+    }
+
+    if inserted > 0 {
+        state.deliveries.notify_one();
     }
 
     Ok((
@@ -285,85 +286,6 @@ fn pairing_qr_svg_data_url(payload: &str) -> Option<String> {
         "data:image/svg+xml;utf8,{}",
         svg.replace('#', "%23").replace('\n', "")
     ))
-}
-
-async fn dispatch_to_subscribers(state: &AppState, message: &InboundMessage) -> ApiResult<()> {
-    let subscriptions = state
-        .store
-        .list_subscriptions_for_tenant(message.tenant_id)
-        .await?;
-    if subscriptions.is_empty() {
-        return Ok(());
-    }
-    let event = normalized_event(message);
-    for subscription in subscriptions {
-        let mut delivery = state
-            .store
-            .insert_webhook_delivery(&subscription, Some(message.id), "messages.upsert", &event)
-            .await?;
-        for attempt in 1..=MAX_DELIVERY_ATTEMPTS {
-            delivery.attempts = attempt;
-            match state.http.post(&subscription.url).json(&event).send().await {
-                Ok(response) => {
-                    let code = response.status().as_u16() as i64;
-                    if response.status().is_success() {
-                        state
-                            .store
-                            .record_webhook_delivery_attempt(
-                                delivery.id,
-                                "delivered",
-                                attempt,
-                                Some(code),
-                                None,
-                            )
-                            .await?;
-                        break;
-                    }
-                    let failed = attempt == MAX_DELIVERY_ATTEMPTS;
-                    state
-                        .store
-                        .record_webhook_delivery_attempt(
-                            delivery.id,
-                            if failed { "failed" } else { "pending" },
-                            attempt,
-                            Some(code),
-                            Some(format!("subscriber returned HTTP {code}")),
-                        )
-                        .await?;
-                }
-                Err(err) => {
-                    let failed = attempt == MAX_DELIVERY_ATTEMPTS;
-                    state
-                        .store
-                        .record_webhook_delivery_attempt(
-                            delivery.id,
-                            if failed { "failed" } else { "pending" },
-                            attempt,
-                            None,
-                            Some(err.to_string()),
-                        )
-                        .await?;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn normalized_event(message: &InboundMessage) -> Value {
-    json!({
-        "id": message.id.to_string(),
-        "event": "messages.upsert",
-        "organization_id": message.organization_id.to_string(),
-        "tenant_id": message.tenant_id.to_string(),
-        "instance_id": message.instance_id.to_string(),
-        "provider_message_id": message.provider_message_id,
-        "chat_id": message.chat_id,
-        "from_me": message.from_me,
-        "push_name": message.push_name,
-        "text": message.text,
-        "timestamp": message.message_timestamp,
-    })
 }
 
 fn verify_instance_webhook(

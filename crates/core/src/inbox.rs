@@ -27,6 +27,16 @@ pub struct InboundMessage {
     pub created_at: DateTime<Utc>,
 }
 
+/// A queued delivery, ready to send.
+#[derive(Debug, Clone)]
+pub struct DueDelivery {
+    pub id: WebhookDeliveryId,
+    pub subscription_id: WebhookSubscriptionId,
+    pub url: String,
+    pub payload: String,
+    pub attempts: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct NewInboundMessage {
     pub instance: WhatsAppInstance,
@@ -521,70 +531,65 @@ impl Store {
         Ok(subscriptions)
     }
 
-    pub async fn insert_webhook_delivery(
+    /// Pending deliveries whose time has come, oldest first, at most
+    /// `per_subscriber` each so that a backlog cannot crowd out the others.
+    pub async fn list_due_deliveries(
         &self,
-        subscription: &WebhookSubscription,
-        inbound_message_id: Option<InboundMessageId>,
-        event_type: &str,
-        payload: &serde_json::Value,
-    ) -> Result<WebhookDelivery> {
-        let now = Utc::now();
-        let delivery = WebhookDelivery {
-            id: WebhookDeliveryId::new(),
-            subscription_id: subscription.id,
-            inbound_message_id,
-            organization_id: subscription.organization_id,
-            tenant_id: subscription.tenant_id,
-            event_type: event_type.to_string(),
-            payload: payload.clone(),
-            status: "pending".into(),
-            attempts: 0,
-            last_status_code: None,
-            last_error: None,
-            created_at: now,
-            updated_at: now,
-        };
-        sqlx::query(
-            "INSERT INTO webhook_deliveries
-             (id, subscription_id, inbound_message_id, organization_id, tenant_id, event_type,
-              payload, status, attempts, last_status_code, last_error, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        per_subscriber: i64,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<DueDelivery>> {
+        let rows = sqlx::query(
+            "SELECT due.id, due.subscription_id, due.payload, due.attempts, s.url
+             FROM (
+                SELECT id, subscription_id, payload, attempts, created_at,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY subscription_id ORDER BY created_at, id
+                       ) AS place
+                FROM webhook_deliveries
+                WHERE status = 'pending' AND next_attempt_at <= ?
+             ) AS due
+             JOIN webhook_subscriptions s ON s.id = due.subscription_id
+             WHERE due.place <= ?
+             ORDER BY due.created_at, due.id",
         )
-        .bind(delivery.id.to_string())
-        .bind(delivery.subscription_id.to_string())
-        .bind(delivery.inbound_message_id.map(|id| id.to_string()))
-        .bind(delivery.organization_id.to_string())
-        .bind(delivery.tenant_id.to_string())
-        .bind(&delivery.event_type)
-        .bind(serde_json::to_string(&delivery.payload).unwrap_or_else(|_| "{}".into()))
-        .bind(&delivery.status)
-        .bind(delivery.attempts)
-        .bind(delivery.last_status_code)
-        .bind(&delivery.last_error)
-        .bind(delivery.created_at.to_rfc3339())
-        .bind(delivery.updated_at.to_rfc3339())
-        .execute(self.pool())
+        .bind(now.to_rfc3339())
+        .bind(per_subscriber)
+        .fetch_all(self.reader())
         .await?;
-        Ok(delivery)
+        rows.iter()
+            .map(|row| {
+                Ok(DueDelivery {
+                    id: parse_id(row.try_get("id")?)?,
+                    subscription_id: parse_id(row.try_get("subscription_id")?)?,
+                    url: row.try_get("url")?,
+                    payload: row.try_get("payload")?,
+                    attempts: row.try_get("attempts")?,
+                })
+            })
+            .collect()
     }
 
-    pub async fn record_webhook_delivery_attempt(
+    /// Record one attempt. Only a pending delivery moves: delivered and failed are final.
+    pub async fn record_delivery_attempt(
         &self,
         delivery_id: WebhookDeliveryId,
         status: &str,
         attempts: i64,
         last_status_code: Option<i64>,
         last_error: Option<String>,
+        next_attempt_at: Option<DateTime<Utc>>,
     ) -> Result<()> {
         sqlx::query(
             "UPDATE webhook_deliveries
-             SET status = ?, attempts = ?, last_status_code = ?, last_error = ?, updated_at = ?
-             WHERE id = ?",
+             SET status = ?, attempts = ?, last_status_code = ?, last_error = ?,
+                 next_attempt_at = ?, updated_at = ?
+             WHERE id = ? AND status = 'pending'",
         )
         .bind(status)
         .bind(attempts)
         .bind(last_status_code)
         .bind(last_error)
+        .bind(next_attempt_at.map(|at| at.to_rfc3339()))
         .bind(Utc::now().to_rfc3339())
         .bind(delivery_id.to_string())
         .execute(self.pool())
@@ -716,4 +721,56 @@ fn is_unique_violation(err: &sqlx::Error) -> bool {
         sqlx::Error::Database(db) => db.message().contains("UNIQUE"),
         _ => false,
     }
+}
+
+/// Queue one delivery per subscriber of the message's tenant. Runs inside the
+/// transaction that stores the message, so neither exists without the other.
+pub(crate) async fn queue_deliveries(
+    conn: &mut sqlx::sqlite::SqliteConnection,
+    message: &InboundMessage,
+) -> Result<()> {
+    let tenant = message.tenant_id.to_string();
+    let subscriptions: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM webhook_subscriptions WHERE tenant_id = ?")
+            .bind(&tenant)
+            .fetch_all(&mut *conn)
+            .await?;
+    if subscriptions.is_empty() {
+        return Ok(());
+    }
+    let event = serde_json::json!({
+        "id": message.id.to_string(),
+        "event": "messages.upsert",
+        "organization_id": message.organization_id.to_string(),
+        "tenant_id": tenant,
+        "instance_id": message.instance_id.to_string(),
+        "provider_message_id": message.provider_message_id,
+        "chat_id": message.chat_id,
+        "from_me": message.from_me,
+        "push_name": message.push_name,
+        "text": message.text,
+        "timestamp": message.message_timestamp,
+    })
+    .to_string();
+    let now = message.created_at.to_rfc3339();
+    for subscription in subscriptions {
+        sqlx::query(
+            "INSERT INTO webhook_deliveries
+             (id, subscription_id, inbound_message_id, organization_id, tenant_id, event_type,
+              payload, status, attempts, next_attempt_at, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, 'messages.upsert', ?, 'pending', 0, ?, ?, ?)",
+        )
+        .bind(WebhookDeliveryId::new().to_string())
+        .bind(subscription)
+        .bind(message.id.to_string())
+        .bind(message.organization_id.to_string())
+        .bind(&tenant)
+        .bind(&event)
+        .bind(&now)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
 }

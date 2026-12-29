@@ -151,9 +151,13 @@ class Rust:
 
     port = RUST_PORT
 
+    def __init__(self, synchronous):
+        self.synchronous = synchronous
+
     def spawn(self):
         env = {**os.environ, "BIND_ADDR": f"127.0.0.1:{RUST_PORT}", "WHATSAPP_ENGINE": "mock",
-               "DATABASE_URL": f"sqlite:{self.db}?mode=rwc", "BOOTSTRAP_SECRET": KEY, "RUST_LOG": "error"}
+               "DATABASE_URL": f"sqlite:{self.db}?mode=rwc", "BOOTSTRAP_SECRET": KEY, "RUST_LOG": "error",
+               "DATABASE_SYNCHRONOUS": self.synchronous}
         began = time.perf_counter()
         self.process = subprocess.Popen([str(RUST_BIN)], env=env)
         wait_up(f"http://127.0.0.1:{RUST_PORT}/health")
@@ -270,16 +274,20 @@ def main():
         node = json.loads((out / "results.json").read_text())["evolution_api"]
     else:
         node = measure(Evolution())
-    rust = measure(Rust())
+    rust, full = measure(Rust("normal")), measure(Rust("full"))
     lines = [
         "# evolution-rust vs Evolution API 2.3.7", "",
         f"{time.strftime('%Y-%m-%d', time.gmtime())}, {CLIENTS} clients, {MESSAGES} messages and {READS} reads "
         f"per run, median of {REPEATS}. Regenerate with `bench/real/run.sh`.", "",
-        "| Measure | Evolution API | evolution-rust | Times better |", "|---|---:|---:|---:|",
+        "| Measure | Evolution API | evolution-rust | Times better | evolution-rust, power-cut safe | Times better |",
+        "|---|---:|---:|---:|---:|---:|",
     ]
     for label, name, higher in ROWS:
-        ratio = rust[name] / node[name] if higher else node[name] / rust[name]
-        lines.append(f"| {label} | {node[name]:,.2f} | {rust[name]:,.2f} | {ratio:,.1f}x |")
+        cells = [f"{node[name]:,.2f}"]
+        for side in (rust, full):
+            ratio = side[name] / node[name] if higher else node[name] / side[name]
+            cells += [f"{side[name]:,.2f}", f"{ratio:,.1f}x"]
+        lines.append(f"| {label} | {' | '.join(cells)} |")
     lines += [
         "", "What each side did:", "",
         "- Neither side was connected to WhatsApp. Real sends are paced by WhatsApp and by the anti-ban rules,",
@@ -287,8 +295,9 @@ def main():
         "- Evolution API stores the message, contact and chat in Postgres, and replies to the webhook before it",
         "  has stored them. evolution-rust checks the sender's secret, stores the message in SQLite and replies",
         "  after commit. Stored-per-second waits for the rows on both sides.",
-        "- SQLite runs with `synchronous=NORMAL`: a power cut can lose the last moments, a process crash cannot.",
-        "  Postgres runs with its defaults, which also survive a power cut.",
+        "- By default evolution-rust survives a process crash, but a power cut can lose the last moments.",
+        "  Postgres's defaults survive both, so the power-cut-safe column (`DATABASE_SYNCHRONOUS=full`) is the",
+        "  like-for-like comparison.",
         "- Memory is the API plus Postgres (unshared and shared memory, no file cache) against one process's RSS.",
         "- Evolution API carries more features in its image; size compares what you must deploy.", "",
     ]
@@ -296,7 +305,8 @@ def main():
         print("\n".join(lines[4 : 6 + len(ROWS)]))
         return
     (out / "results.md").write_text("\n".join(lines))
-    (out / "results.json").write_text(json.dumps({"evolution_api": node, "evolution_rust": rust}, indent=2) + "\n")
+    (out / "results.json").write_text(json.dumps({"evolution_api": node, "evolution_rust": rust,
+                                                 "evolution_rust_full": full}, indent=2) + "\n")
     print("\n".join(lines))
 
 

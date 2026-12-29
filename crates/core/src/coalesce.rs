@@ -4,7 +4,9 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::error::{CoreError, Result};
 use crate::ids::InboundMessageId;
-use crate::inbox::{inbound_from_row, InboundMessage, InsertInboundResult, NewInboundMessage};
+use crate::inbox::{
+    inbound_from_row, queue_deliveries, InboundMessage, InsertInboundResult, NewInboundMessage,
+};
 use crate::models::AuditLog;
 use crate::store::{remember_inbound, InboundDedup};
 use parking_lot::RwLock;
@@ -32,6 +34,10 @@ pub(crate) enum WriteOp {
 
 impl WriteOp {
     fn forces_transaction(&self) -> bool {
+        // A message and its queued deliveries must land together.
+        if matches!(self, Self::Inbound { .. }) {
+            return true;
+        }
         #[cfg(test)]
         {
             matches!(self, Self::FailBatch { .. })
@@ -239,21 +245,23 @@ async fn apply_inbound(
         .await?;
     }
 
+    let message = InboundMessage {
+        id,
+        organization_id: incoming.instance.organization_id,
+        tenant_id: incoming.instance.tenant_id,
+        instance_id: incoming.instance.id,
+        provider_message_id: incoming.provider_message_id,
+        chat_id: incoming.chat_id,
+        from_me: incoming.from_me,
+        push_name: incoming.push_name,
+        text: incoming.text,
+        message_timestamp: incoming.message_timestamp,
+        payload: incoming.payload,
+        created_at,
+    };
+    queue_deliveries(conn, &message).await?;
     Ok(InsertInboundResult {
-        message: InboundMessage {
-            id,
-            organization_id: incoming.instance.organization_id,
-            tenant_id: incoming.instance.tenant_id,
-            instance_id: incoming.instance.id,
-            provider_message_id: incoming.provider_message_id,
-            chat_id: incoming.chat_id,
-            from_me: incoming.from_me,
-            push_name: incoming.push_name,
-            text: incoming.text,
-            message_timestamp: incoming.message_timestamp,
-            payload: incoming.payload,
-            created_at,
-        },
+        message,
         inserted: true,
     })
 }

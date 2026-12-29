@@ -1,7 +1,7 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use evolution_core::{AuthScope, MockEngine, Store};
-use evolution_server::{app, AppState};
+use evolution_server::{app, deliveries, AppState};
 use hmac::{Hmac, Mac};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
@@ -14,6 +14,7 @@ type HmacSha256 = Hmac<Sha256>;
 
 struct Fixture {
     app: axum::Router,
+    state: AppState,
     store: Store,
     tenant_a_token: String,
     tenant_b_token: String,
@@ -73,8 +74,10 @@ async fn seed() -> Fixture {
         .await
         .unwrap();
 
+    let state = AppState::with_mock(store.clone(), mock);
     Fixture {
-        app: app(AppState::with_mock(store.clone(), mock)),
+        app: app(state.clone()),
+        state,
         store,
         tenant_a_token: tenant_a_token.raw_token,
         tenant_b_token: tenant_b_token.raw_token,
@@ -329,6 +332,7 @@ async fn tenant_scoped_webhook_forwarding_uses_wiremock() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(deliveries::deliver_due(&fixture.state).await.unwrap(), 1);
 
     let (status, deliveries) = api(
         &fixture.app,
@@ -448,4 +452,150 @@ async fn customer_reply_resets_the_unanswered_counter() {
     post_webhook(&fixture.app, &fixture.instance_a_id, &headers, &reply).await;
     let limit = fixture.store.get_instance_rate_limit(id).await.unwrap();
     assert_eq!(limit.unreplied_outbound, 0);
+}
+
+async fn subscribe(fixture: &Fixture, url: String) {
+    let (status, _) = api(
+        &fixture.app,
+        "POST",
+        "/api/webhooks/subscriptions",
+        Some(&fixture.tenant_a_token),
+        Some(json!({ "url": url })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+}
+
+async fn receive(fixture: &Fixture, id: &str) {
+    let (status, _) = post_webhook(
+        &fixture.app,
+        &fixture.instance_a_id,
+        &[("x-webhook-secret", fixture.secret_a.as_str())],
+        &upsert_payload(id, "hello"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+async fn delivery_rows(fixture: &Fixture) -> Value {
+    let (status, rows) = api(
+        &fixture.app,
+        "GET",
+        "/api/webhooks/deliveries",
+        Some(&fixture.tenant_a_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    rows
+}
+
+async fn make_due(fixture: &Fixture) {
+    sqlx::query(
+        "UPDATE webhook_deliveries SET next_attempt_at = created_at WHERE status = 'pending'",
+    )
+    .execute(fixture.store.pool())
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn slow_subscriber_does_not_hold_up_the_inbound_reply() {
+    let fixture = seed().await;
+    let slow = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(5)))
+        .mount(&slow)
+        .await;
+    subscribe(&fixture, format!("{}/slow", slow.uri())).await;
+
+    let started = std::time::Instant::now();
+    receive(&fixture, "msg-fast").await;
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    // Stored before anything was sent, so a crash here loses nothing.
+    assert_eq!(delivery_rows(&fixture).await[0]["status"], "pending");
+}
+
+#[tokio::test]
+async fn failed_delivery_waits_then_is_retried() {
+    let fixture = seed().await;
+    let subscriber = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .mount(&subscriber)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&subscriber)
+        .await;
+    subscribe(&fixture, format!("{}/agent", subscriber.uri())).await;
+    receive(&fixture, "msg-retry").await;
+
+    assert_eq!(deliveries::deliver_due(&fixture.state).await.unwrap(), 0);
+    let rows = delivery_rows(&fixture).await;
+    assert_eq!(rows[0]["status"], "pending");
+    assert_eq!(rows[0]["last_status_code"], 503);
+    // Not due yet, so nothing is sent.
+    assert_eq!(deliveries::deliver_due(&fixture.state).await.unwrap(), 0);
+    assert_eq!(subscriber.received_requests().await.unwrap().len(), 1);
+
+    make_due(&fixture).await;
+    assert_eq!(deliveries::deliver_due(&fixture.state).await.unwrap(), 1);
+    let rows = delivery_rows(&fixture).await;
+    assert_eq!(rows[0]["status"], "delivered");
+    assert_eq!(rows[0]["attempts"], 2);
+    let sent = subscriber.received_requests().await.unwrap();
+    assert_eq!(sent[0].body, sent[1].body, "a repeat carries the same id");
+}
+
+#[tokio::test]
+async fn delivery_gives_up_after_the_last_wait() {
+    let fixture = seed().await;
+    let subscriber = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(7)
+        .mount(&subscriber)
+        .await;
+    subscribe(&fixture, format!("{}/agent", subscriber.uri())).await;
+    receive(&fixture, "msg-dead").await;
+    for _ in 0..9 {
+        make_due(&fixture).await;
+        deliveries::deliver_due(&fixture.state).await.unwrap();
+    }
+    let rows = delivery_rows(&fixture).await;
+    assert_eq!(rows[0]["status"], "failed");
+    assert_eq!(rows[0]["attempts"], 7);
+}
+
+#[tokio::test]
+async fn background_loop_isolates_a_slow_subscriber() {
+    let fixture = seed().await;
+    let slow = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(8)))
+        .mount(&slow)
+        .await;
+    let quick = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&quick)
+        .await;
+    subscribe(&fixture, format!("{}/slow", slow.uri())).await;
+    subscribe(&fixture, format!("{}/quick", quick.uri())).await;
+    deliveries::spawn(fixture.state.clone());
+    for n in 0..5 {
+        receive(&fixture, &format!("msg-{n}")).await;
+    }
+    let all = async {
+        while quick.received_requests().await.unwrap().len() < 5 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(4), all)
+        .await
+        .expect("the quick subscriber waited for the slow one");
+    // One request in flight per subscriber, never the same delivery twice.
+    assert_eq!(slow.received_requests().await.unwrap().len(), 1);
 }
