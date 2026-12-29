@@ -290,6 +290,16 @@ async fn a_pause_and_an_opt_out_stop_every_direct_send() {
     let (status, _) = fixture.call(admin, "POST", "resume", json!({})).await;
     assert_eq!(status, StatusCode::OK);
 
+    let tripped = fixture
+        .store
+        .trip_instance_circuit(fixture.line.id, "errors");
+    tripped.await.unwrap();
+    everything_is_refused().await;
+    let (status, _) = fixture
+        .call(admin, "POST", "breaker/reset", json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
     // Opted out under another spelling of the same number.
     let tenant = fixture.line.tenant_id;
     let written = format!("+{TO}@s.whatsapp.net");

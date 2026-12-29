@@ -390,6 +390,13 @@ pub fn utc_date_key(now: DateTime<Utc>) -> String {
     format!("{:04}-{:02}-{:02}", now.year(), now.month(), now.day())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendBlock {
+    Paused,
+    CircuitOpen,
+    OptedOut,
+}
+
 impl Store {
     pub async fn create_campaign(
         &self,
@@ -1396,6 +1403,38 @@ impl Store {
         .await?
         .ok_or(CoreError::NotFound)?;
         rate_limit_from_row(&row)
+    }
+
+    /// Why nothing may be sent to this contact from this number right now.
+    /// One narrow read, because every direct send waits for it.
+    pub async fn send_block(
+        &self,
+        instance: &crate::models::WhatsAppInstance,
+        to: &str,
+    ) -> Result<Option<SendBlock>> {
+        // No row in either table means no limit was set and nobody opted out.
+        let (paused, circuit_open, opted_out): (bool, bool, bool) = sqlx::query_as(
+            "SELECT
+               EXISTS (SELECT 1 FROM instance_rate_limits WHERE instance_id = ?1 AND paused = 1),
+               EXISTS (SELECT 1 FROM instance_rate_limits
+                       WHERE instance_id = ?1 AND circuit_open = 1),
+               EXISTS (SELECT 1 FROM recipient_suppressions
+                       WHERE tenant_id = ?2 AND recipient = ?3 AND opted_out = 1)",
+        )
+        .bind(instance.id.to_string())
+        .bind(instance.tenant_id.to_string())
+        .bind(recipient_key(to))
+        .fetch_one(self.reader())
+        .await?;
+        Ok(if paused {
+            Some(SendBlock::Paused)
+        } else if circuit_open {
+            Some(SendBlock::CircuitOpen)
+        } else if opted_out {
+            Some(SendBlock::OptedOut)
+        } else {
+            None
+        })
     }
 
     pub async fn configure_instance_rate_limit(
