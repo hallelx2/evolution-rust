@@ -39,6 +39,12 @@ export type Message = {
   text: string | null;
   timestamp: number | null;
 };
+export type MediaInfo = {
+  mimetype: string | null;
+  size: number | null;
+  file_name: string | null;
+  view_once: boolean;
+};
 export type InboundMessage = {
   id: string;
   tenant_id: string;
@@ -48,6 +54,8 @@ export type InboundMessage = {
   from_me: boolean;
   push_name: string | null;
   text: string | null;
+  kind: string | null;
+  media: MediaInfo | null;
   message_timestamp: number | null;
   created_at: string;
 };
@@ -239,6 +247,13 @@ export class ApiError extends Error {
   }
 }
 
+async function requestFile(path: string): Promise<Blob> {
+  const response = await fetch(path, { headers: { Authorization: `Bearer ${getToken()}` } });
+  if (response.ok) return response.blob();
+  const data = (await response.json().catch(() => null)) as { message?: string } | null;
+  throw new ApiError(response.status, data?.message ?? `Request failed (${response.status})`);
+}
+
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const token = getToken();
   const headers = new Headers(init.headers);
@@ -261,6 +276,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 export const api = {
   me: () => request<Me>("/api/me"),
+  file: (messageId: string) => requestFile(`/api/inbound-messages/${messageId}/media`),
   organization: () => request<Organization>("/api/organization"),
   tenants: () => request<Tenant[]>("/api/tenants"),
   instances: () => request<Instance[]>("/api/instances"),

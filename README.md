@@ -734,6 +734,7 @@ An opt-out holds however the number is written (`+234 801…`, `234801…`,
 | Method | Path | Notes |
 |---|---|---|
 | `GET` | `/api/inbound-messages` | Optional `tenant_id`, `instance_id`, `chat_id`, `limit`, `before` |
+| `GET` | `/api/inbound-messages/{message_id}/media` | The file of a received message, up to 16 MB |
 | `POST` | `/api/instances/{instance_id}/stage-send` | Draft outbound (`to`, `text`); InstanceAgent allowed |
 | `GET` | `/api/instances/{instance_id}/recipient-state?recipient=` | Opt-out and cooldown |
 | `POST` | `/api/instances/{instance_id}/inbound-replies` | Reset unreplied outbound counter |
@@ -766,6 +767,22 @@ time and never more than 500. For the next page, pass the last row's id as
 | `POST` | `/api/calendar/slots/{slot_id}/draft` | `{ "body": "…" }` |
 | `POST` | `/api/calendar/slots/{slot_id}/approve` | Approve a drafted slot and enqueue its outbound job |
 | `POST` | `/api/calendar/slots/{slot_id}/reschedule` | `{ "scheduled_at": RFC3339 }` |
+
+A received message says what it is in `kind`: `text`, `image`, `video`,
+`audio`, `voice`, `document`, `sticker`, `location`, `contact`, `poll`,
+`reaction` or `other`. A file adds `media`, with the `mimetype`, `size`,
+`file_name` and `view_once` its sender gave. A caption is the message's `text`,
+so automation rules see it. Messages stored before this version have neither.
+
+The file is not stored. It is fetched from WhatsApp, or from Evolution API,
+when somebody asks. WhatsApp deletes its copy after some weeks; the native
+engine then asks the phone to upload it again, which works while the phone is
+online and still has the file. View-once files are never fetched. The sender
+picks the type of a file, so anything but common pictures, sound, video and PDF
+is served as `application/octet-stream`.
+
+Leave **Webhook Base64** off in Evolution API. It puts the whole file in the
+webhook, and a webhook over 2 MB is refused.
 
 ### Automations
 

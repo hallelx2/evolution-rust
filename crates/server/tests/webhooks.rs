@@ -625,6 +625,7 @@ fn event(id: &str) -> InboundEvent {
         push_name: Some("Alice".into()),
         text: Some("from the phone".into()),
         timestamp: Some(1_700_000_000),
+        content: Default::default(),
     }
 }
 

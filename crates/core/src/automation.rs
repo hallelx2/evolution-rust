@@ -879,6 +879,8 @@ mod tests {
             from_me: false,
             push_name: None,
             text: Some(text.into()),
+            kind: None,
+            media: None,
             message_timestamp: Some(at.timestamp()),
             payload: serde_json::Value::Null,
             created_at: at,

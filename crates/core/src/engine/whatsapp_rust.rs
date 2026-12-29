@@ -5,8 +5,8 @@ use async_trait::async_trait;
 use tokio::sync::Mutex;
 
 use super::{
-    outgoing, Chat, EngineError, Group, InboundEvent, InboundSink, InstanceStatus, Message,
-    MessageKey, NumberCheck, Outgoing, PairingCode, PairingQr, Performed, Presence,
+    outgoing, Chat, EngineError, Group, InboundEvent, InboundSink, InstanceStatus, MediaRequest,
+    Message, MessageKey, NumberCheck, Outgoing, PairingCode, PairingQr, Performed, Presence,
     SendTextRequest, SentMessage, SinkError, WhatsAppEngine,
 };
 
@@ -56,6 +56,11 @@ pub trait NativeTransport: Send + Sync {
         numbers: &[String],
     ) -> Result<Vec<NumberCheck>, EngineError>;
     async fn list_groups(&self, instance_name: &str) -> Result<Vec<Group>, EngineError>;
+    async fn fetch_media(
+        &self,
+        instance_name: &str,
+        request: &MediaRequest,
+    ) -> Result<Vec<u8>, EngineError>;
     async fn pairing_qr(&self, instance_name: &str) -> Result<PairingQr, EngineError>;
     async fn pairing_code(
         &self,
@@ -75,6 +80,10 @@ struct InstanceData {
     chats: Vec<Chat>,
     messages: HashMap<String, Vec<Message>>,
     actions: usize,
+}
+
+fn no_media_ref() -> EngineError {
+    EngineError::Invalid("the details needed to fetch this file were not kept".into())
 }
 
 /// In-process WhatsApp session stand-in. No sockets, pairing, or credentials.
@@ -251,6 +260,17 @@ impl NativeTransport for SimulatedTransport {
                 size: None,
             })
             .collect())
+    }
+
+    /// The simulated file is its own reference.
+    async fn fetch_media(
+        &self,
+        instance_name: &str,
+        request: &MediaRequest,
+    ) -> Result<Vec<u8>, EngineError> {
+        self.instance_status(instance_name).await?;
+        let file = request.media_ref.clone();
+        file.map(String::into_bytes).ok_or_else(no_media_ref)
     }
 
     async fn pairing_qr(&self, instance_name: &str) -> Result<PairingQr, EngineError> {
@@ -439,6 +459,14 @@ impl WhatsAppEngine for WhatsappRustEngine {
     }
     async fn list_groups(&self, instance_name: &str) -> Result<Vec<Group>, EngineError> {
         self.transport.list_groups(instance_name).await
+    }
+
+    async fn fetch_media(
+        &self,
+        instance_name: &str,
+        request: &MediaRequest,
+    ) -> Result<Vec<u8>, EngineError> {
+        self.transport.fetch_media(instance_name, request).await
     }
 
     async fn pairing_qr(&self, instance_name: &str) -> Result<PairingQr, EngineError> {

@@ -5,9 +5,13 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 
 use super::{
-    outgoing, Chat, EngineError, Group, InstanceStatus, Message, MessageKey, NumberCheck, Outgoing,
-    PairingQr, Performed, Presence, SendTextRequest, SentMessage, WhatsAppEngine,
+    outgoing, Chat, EngineError, Group, InstanceStatus, MediaRequest, Message, MessageKey,
+    NumberCheck, Outgoing, PairingQr, Performed, Presence, SendTextRequest, SentMessage,
+    WhatsAppEngine,
 };
+
+/// A PNG of one pixel.
+const PICTURE: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89\0\0\0\rIDATx\x9cc\xf8\xcf\xc0\xf0\x1f\0\x05\0\x01\xff\x89\x99=\x1d\0\0\0\0IEND\xaeB`\x82";
 
 #[derive(Debug, Default, Clone)]
 struct InstanceData {
@@ -249,6 +253,16 @@ impl WhatsAppEngine for MockEngine {
                 size: None,
             })
             .collect())
+    }
+
+    /// Always the same small picture.
+    async fn fetch_media(
+        &self,
+        instance_name: &str,
+        _request: &MediaRequest,
+    ) -> Result<Vec<u8>, EngineError> {
+        self.instance_status(instance_name).await?;
+        Ok(PICTURE.to_vec())
     }
 
     async fn pairing_qr(&self, instance_name: &str) -> Result<PairingQr, EngineError> {

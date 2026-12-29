@@ -1,12 +1,14 @@
 use async_trait::async_trait;
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::{
-    outgoing, Chat, EngineError, Group, InstanceStatus, MediaKind, Message, MessageKey,
-    NumberCheck, Outgoing, PairingCode, PairingQr, Performed, Presence, SendTextRequest,
-    SentMessage, WhatsAppEngine,
+    outgoing, Chat, EngineError, Group, InstanceStatus, MediaKind, MediaRequest, Message,
+    MessageKey, NumberCheck, Outgoing, PairingCode, PairingQr, Performed, Presence,
+    SendTextRequest, SentMessage, WhatsAppEngine,
 };
 
 /// WhatsApp accepts a pairing code for about three minutes.
@@ -21,7 +23,7 @@ const TYPING_MS: u64 = 3_000;
 /// - `POST /chat/findChats/{instance}`
 /// - `POST /chat/findMessages/{instance}`
 /// - `POST /message/send*/{instance}`
-/// - `/chat/*` for edits, deletes, read receipts, presence and number checks
+/// - `/chat/*` for edits, deletes, read receipts, presence, number checks and files
 /// - `GET  /group/fetchAllGroups/{instance}`
 ///
 /// Authentication uses the `apikey` header.
@@ -63,20 +65,26 @@ impl EvolutionAdapter {
     }
 
     async fn send_bytes(&self, request: reqwest::RequestBuilder) -> Result<Vec<u8>, EngineError> {
-        let response = request
+        let mut response = request
             .headers(self.headers.clone())
             .send()
             .await
             .map_err(request_error)?;
         let status = response.status();
-        let body = response.bytes().await.map_err(request_error)?;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(request_error)? {
+            if body.len() + chunk.len() > MAX_RESPONSE {
+                return Err(EngineError::Parse("the response is too large".into()));
+            }
+            body.extend_from_slice(&chunk);
+        }
         if !status.is_success() {
             return Err(EngineError::Status {
                 status: status.as_u16(),
                 body: String::from_utf8_lossy(&body).into_owned(),
             });
         }
-        Ok(body.to_vec())
+        Ok(body)
     }
 
     async fn post(&self, path: String, body: Value) -> Result<Value, EngineError> {
@@ -89,6 +97,9 @@ impl EvolutionAdapter {
         serde_json::from_slice(&body).map_err(|err| EngineError::Parse(err.to_string()))
     }
 }
+
+/// The largest file in base64, and room for a long list of chats.
+const MAX_RESPONSE: usize = 32 * 1024 * 1024;
 
 /// Only a failed connection proves the request never left this process.
 fn request_error(err: reqwest::Error) -> EngineError {
@@ -263,6 +274,25 @@ impl WhatsAppEngine for EvolutionAdapter {
             })
         };
         Ok(rows.iter().filter_map(group).collect())
+    }
+
+    async fn fetch_media(
+        &self,
+        instance_name: &str,
+        request: &MediaRequest,
+    ) -> Result<Vec<u8>, EngineError> {
+        let path = format!("/chat/getBase64FromMediaMessage/{instance_name}");
+        let body = json!({ "message": { "key": {
+            "id": request.message_id,
+            "remoteJid": request.chat_id,
+            "fromMe": request.from_me,
+        } } });
+        let value = self.post(path, body).await?;
+        let data = value.get("base64").and_then(Value::as_str);
+        let data = data.ok_or_else(|| EngineError::Parse("no file in the response".into()))?;
+        STANDARD
+            .decode(data)
+            .map_err(|_| EngineError::Parse("the file is not valid base64".into()))
     }
 
     async fn pairing_code(

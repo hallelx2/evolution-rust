@@ -8,6 +8,7 @@ pub mod deliveries;
 mod error;
 mod fleet;
 mod mcp;
+mod media;
 mod native_inbound;
 mod outreach_routes;
 mod routes;
@@ -39,6 +40,8 @@ pub struct AppState {
     pub deliveries: Arc<tokio::sync::Notify>,
     /// Wakes the automation rules when a message is stored.
     pub automations: Arc<tokio::sync::Notify>,
+    /// How many files may be fetched at once.
+    pub media_fetches: Arc<tokio::sync::Semaphore>,
 }
 
 impl AppState {
@@ -53,6 +56,7 @@ impl AppState {
             http: pooled_http_client(),
             deliveries: Arc::default(),
             automations: Arc::default(),
+            media_fetches: Arc::new(tokio::sync::Semaphore::new(media::MAX_FETCHES)),
         }
     }
 
@@ -67,6 +71,7 @@ impl AppState {
             http: pooled_http_client(),
             deliveries: Arc::default(),
             automations: Arc::default(),
+            media_fetches: Arc::new(tokio::sync::Semaphore::new(media::MAX_FETCHES)),
         }
     }
 
@@ -81,6 +86,7 @@ impl AppState {
             http: pooled_http_client(),
             deliveries: Arc::default(),
             automations: Arc::default(),
+            media_fetches: Arc::new(tokio::sync::Semaphore::new(media::MAX_FETCHES)),
         }
     }
 
@@ -121,6 +127,7 @@ fn pooled_http_client() -> reqwest::Client {
 pub fn app(state: AppState) -> Router {
     let authenticated = routes::api_router()
         .merge(actions::api_router())
+        .merge(media::api_router())
         .merge(outreach_routes::api_router())
         .merge(fleet::api_router())
         .merge(approvals::api_router())

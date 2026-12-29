@@ -815,24 +815,28 @@ function InboxView({ tenantScope }: { tenantScope: string }) {
   }
 
   // The engine and the store can both hold a message; show it once, in order.
-  const thread = [
-    ...new Map(
-      [
-        ...stored.map((item) => ({
-          id: item.provider_message_id,
-          fromMe: item.from_me,
-          text: item.text ?? "",
-          at: item.message_timestamp ?? Date.parse(item.created_at) / 1000,
-        })),
-        ...messages.map((message) => ({
-          id: message.id,
-          fromMe: message.from_me,
-          text: message.text ?? "",
-          at: message.timestamp ?? 0,
-        })),
-      ].map((item) => [item.id, item]),
-    ).values(),
-  ].sort((a, b) => a.at - b.at);
+  // The engine has the latest text, the store knows what kind it was.
+  const byId = new Map<string, ThreadItem>();
+  for (const item of stored) {
+    byId.set(item.provider_message_id, {
+      id: item.provider_message_id,
+      fromMe: item.from_me,
+      text: item.text ?? "",
+      at: item.message_timestamp ?? Date.parse(item.created_at) / 1000,
+      stored: item,
+    });
+  }
+  for (const message of messages) {
+    const known = byId.get(message.id);
+    byId.set(message.id, {
+      id: message.id,
+      fromMe: message.from_me,
+      text: message.text || known?.text || "",
+      at: message.timestamp ?? known?.at ?? 0,
+      stored: known?.stored,
+    });
+  }
+  const thread = [...byId.values()].sort((a, b) => a.at - b.at);
 
   async function send(event: FormEvent) {
     event.preventDefault();
@@ -899,7 +903,7 @@ function InboxView({ tenantScope }: { tenantScope: string }) {
                       : "bg-[var(--elevated)]"
                   }`}
                 >
-                  {item.text || "(no text)"}
+                  <MessageBody item={item} />
                 </div>
               ))}
             </div>
@@ -2861,6 +2865,102 @@ function Meter({ label, value, max }: { label: string; value: number; max: numbe
       </p>
       <Progress value={value} max={max} />
     </div>
+  );
+}
+
+type ThreadItem = {
+  id: string;
+  fromMe: boolean;
+  text: string;
+  at: number;
+  stored?: InboundMessage;
+};
+
+const KIND_LABEL: Record<string, string> = {
+  image: "Photo",
+  video: "Video",
+  audio: "Audio",
+  voice: "Voice note",
+  document: "Document",
+  sticker: "Sticker",
+  location: "Location",
+  contact: "Contact",
+  poll: "Poll",
+  reaction: "Reaction",
+};
+
+function fileSize(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function MessageBody({ item }: { item: ThreadItem }) {
+  const { stored, text } = item;
+  if (stored?.media) {
+    return (
+      <>
+        <MessageFile message={stored} />
+        {text ? <p className="mt-2 whitespace-pre-wrap break-words">{text}</p> : null}
+      </>
+    );
+  }
+  if (text) return <span className="whitespace-pre-wrap break-words">{text}</span>;
+  const label = stored?.kind ? (KIND_LABEL[stored.kind] ?? "Unsupported message") : "(no text)";
+  return <span className="opacity-70">{label}</span>;
+}
+
+/** The file is fetched from WhatsApp only when somebody opens it. */
+function MessageFile({ message }: { message: InboundMessage }) {
+  const [url, setUrl] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const kind = message.kind ?? "document";
+  const media = message.media;
+  const label = KIND_LABEL[kind] ?? "File";
+
+  useEffect(() => () => void (url && URL.revokeObjectURL(url)), [url]);
+
+  async function open() {
+    setBusy(true);
+    setError(null);
+    try {
+      setUrl(URL.createObjectURL(await api.file(message.id)));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to open the file");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const name = media?.file_name ?? label;
+  const about = [name, media?.size ? fileSize(media.size) : null].filter(Boolean).join(" · ");
+  if (media?.view_once) return <span className="opacity-70">{label}, view once. Open it on the phone.</span>;
+  if (url && (kind === "image" || kind === "sticker")) {
+    return <img src={url} alt={label} className="max-h-72 min-h-8 min-w-8 max-w-full rounded-md" />;
+  }
+  if (url && kind === "video") return <video src={url} controls className="max-h-72 max-w-full" />;
+  if (url && (kind === "audio" || kind === "voice")) {
+    return <audio src={url} controls className="max-w-full" />;
+  }
+  return (
+    <>
+      {url ? (
+        <a href={url} download={name} className="break-all underline">
+          Save {about}
+        </a>
+      ) : (
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => void open()}
+          className="btn min-h-8 max-w-full break-all border border-current px-2 py-1 text-left text-xs"
+        >
+          {busy ? "Fetching…" : `Open ${about}`}
+        </button>
+      )}
+      {error ? <p className="mt-1 text-xs text-[var(--amber)]">{error}</p> : null}
+    </>
   );
 }
 

@@ -20,11 +20,11 @@ pub(crate) static COMMITS: std::sync::atomic::AtomicUsize = std::sync::atomic::A
 
 pub(crate) enum WriteOp {
     Inbound {
-        incoming: NewInboundMessage,
+        incoming: Box<NewInboundMessage>,
         reply: oneshot::Sender<Result<InsertInboundResult>>,
     },
     Audit {
-        entry: AuditLog,
+        entry: Box<AuditLog>,
         details_json: String,
         reply: oneshot::Sender<Result<AuditLog>>,
     },
@@ -140,7 +140,7 @@ async fn apply_batch(writer: &SqlitePool, batch: &[WriteOp]) -> Result<Vec<Batch
             match op {
                 WriteOp::Inbound { incoming, .. } => {
                     replies.push(BatchReply::Inbound(
-                        apply_inbound(&mut conn, incoming.clone()).await?,
+                        apply_inbound(&mut conn, (**incoming).clone()).await?,
                     ));
                 }
                 WriteOp::Audit {
@@ -149,7 +149,7 @@ async fn apply_batch(writer: &SqlitePool, batch: &[WriteOp]) -> Result<Vec<Batch
                     ..
                 } => {
                     apply_audit(&mut conn, entry, details_json).await?;
-                    replies.push(BatchReply::Audit(entry.clone()));
+                    replies.push(BatchReply::Audit((**entry).clone()));
                 }
                 #[cfg(test)]
                 WriteOp::FailBatch { .. } => {
@@ -196,11 +196,13 @@ async fn apply_inbound(
             serde_json::to_string(&incoming.payload).unwrap_or_else(|_| "{}".into());
         serialized_payload.as_str()
     };
+    let media = incoming.content.media.as_ref();
+    let media_json = media.and_then(|media| serde_json::to_string(media).ok());
     let result = sqlx::query(
         "INSERT INTO inbound_messages
          (id, organization_id, tenant_id, instance_id, provider_message_id, chat_id,
-          from_me, push_name, text, message_timestamp, payload, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          from_me, push_name, text, message_timestamp, payload, created_at, kind, media, media_ref)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(instance_id, provider_message_id) DO NOTHING",
     )
     .bind(id.to_string())
@@ -215,6 +217,9 @@ async fn apply_inbound(
     .bind(incoming.message_timestamp)
     .bind(payload_json)
     .bind(created_at.to_rfc3339())
+    .bind(&incoming.content.kind)
+    .bind(media_json)
+    .bind(&incoming.content.media_ref)
     .execute(&mut *conn)
     .await?;
 
@@ -255,6 +260,8 @@ async fn apply_inbound(
         from_me: incoming.from_me,
         push_name: incoming.push_name,
         text: incoming.text,
+        kind: incoming.content.kind,
+        media: incoming.content.media,
         message_timestamp: incoming.message_timestamp,
         payload: incoming.payload,
         created_at,
@@ -331,6 +338,7 @@ mod tests {
             from_me: false,
             push_name: Some("Bench".into()),
             text: Some(id.to_string()),
+            content: Default::default(),
             message_timestamp: Some(1),
             payload: serde_json::json!({ "id": id }),
             payload_json: Some(format!("{{\"id\":\"{id}\"}}")),

@@ -117,8 +117,11 @@ impl Store {
         &self,
         incoming: NewInboundMessage,
     ) -> Result<InsertInboundResult> {
-        self.enqueue_write(|reply| WriteOp::Inbound { incoming, reply })
-            .await
+        self.enqueue_write(|reply| WriteOp::Inbound {
+            incoming: Box::new(incoming),
+            reply,
+        })
+        .await
     }
 
     pub(crate) fn cache_instance(&self, instance: WhatsAppInstance) {
@@ -804,7 +807,7 @@ impl Store {
         };
         let details_json = serde_json::to_string(&entry.details).unwrap_or_else(|_| "{}".into());
         self.enqueue_write(|reply| WriteOp::Audit {
-            entry: entry.clone(),
+            entry: Box::new(entry.clone()),
             details_json,
             reply,
         })
