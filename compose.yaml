@@ -1,0 +1,24 @@
+# docker compose up -d, then open http://localhost:8080
+services:
+  evolution:
+    image: ghcr.io/hallelx2/evolution-rust:latest
+    restart: unless-stopped
+    ports:
+      # Only this machine can reach it. Put a reverse proxy with HTTPS in front
+      # before opening it to the internet: tokens travel in every request.
+      - "127.0.0.1:8080:8080"
+    environment:
+      # Needed once, to create the first organisation. Make one with:
+      #   echo "BOOTSTRAP_SECRET=$(openssl rand -hex 24)" >> .env
+      BOOTSTRAP_SECRET: ${BOOTSTRAP_SECRET:?see the comment in compose.yaml}
+      # Also survive a power cut, not only a crash. Writes are slower.
+      DATABASE_SYNCHRONOUS: ${DATABASE_SYNCHRONOUS:-full}
+    volumes:
+      # Messages, tokens and WhatsApp sessions. Whoever has this can use your number.
+      - evolution-data:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+volumes:
+  evolution-data:
