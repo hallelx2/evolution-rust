@@ -6,7 +6,7 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use evolution_core::{
-    AuthContext, CoreError, Group, MessageKey, NumberCheck, Outgoing, Performed, Presence,
+    AuthContext, Group, MessageKey, NumberCheck, Outgoing, Performed, Presence, SendBlock,
     WhatsAppInstance, MAX_MEDIA_BYTES,
 };
 use serde::Deserialize;
@@ -44,24 +44,15 @@ pub(crate) async fn require_sendable(
     instance: &WhatsAppInstance,
     to: &str,
 ) -> ApiResult<()> {
-    match state.store.get_instance_rate_limit(instance.id).await {
-        Ok(limit) if limit.paused => {
-            return Err(ApiError::conflict("sending is paused on this number"));
+    let reason = match state.store.send_block(instance, to).await? {
+        None => return Ok(()),
+        Some(SendBlock::Paused) => "sending is paused on this number",
+        Some(SendBlock::CircuitOpen) => {
+            "sending stopped after repeated errors on this number; reset its breaker first"
         }
-        Ok(limit) if limit.circuit_open => {
-            return Err(ApiError::conflict(
-                "sending stopped after repeated errors on this number; reset its breaker first",
-            ));
-        }
-        // No limits have been set up for this number yet.
-        Ok(_) | Err(CoreError::NotFound) => {}
-        Err(err) => return Err(err.into()),
-    }
-    let tenant = instance.tenant_id;
-    if state.store.recipient_is_opted_out(tenant, to).await? {
-        return Err(ApiError::conflict("this contact has opted out"));
-    }
-    Ok(())
+        Some(SendBlock::OptedOut) => "this contact has opted out",
+    };
+    Err(ApiError::conflict(reason))
 }
 
 pub(crate) async fn perform(

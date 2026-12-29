@@ -55,6 +55,8 @@ def wait_up(url, seconds=90):
         try:
             urllib.request.urlopen(url, timeout=1).read()
             return time.perf_counter() - started
+        except urllib.error.HTTPError:
+            return time.perf_counter() - started  # refused, but answered
         except (urllib.error.URLError, OSError):
             time.sleep(0.005)
     raise SystemExit(f"{url} did not start")
@@ -97,12 +99,14 @@ class Evolution:
             time.sleep(0.5)
         flags = [part for name, value in env.items() for part in ("-e", f"{name}={value}")]
         sh("docker", "run", "-d", "--name", API, "--network", "host", *flags, API_IMAGE)
-        wait_up(f"http://127.0.0.1:{API_PORT}/")
+        # Its home page asks web.whatsapp.com for a version, so it would time the internet.
+        ready = f"http://127.0.0.1:{API_PORT}/instance/fetchInstances"
+        wait_up(ready, 300)  # creates its tables first
         # A restart skips first-time migrations' work, so it is the fair cold start.
         sh("docker", "stop", "-t", "2", API)
         began = time.perf_counter()
         sh("docker", "start", API)
-        wait_up(f"http://127.0.0.1:{API_PORT}/")
+        wait_up(ready)
         self.cold = time.perf_counter() - began
         self.headers = {"apikey": KEY}
         call(f"http://127.0.0.1:{API_PORT}/instance/create",

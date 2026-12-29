@@ -876,21 +876,21 @@ an `id` they have already handled.
 
 2026-12-29, 32 clients, 2000 messages and 4000 reads per round, median of 3 rounds. Regenerate with `bench/real/run.sh`.
 
-| Measure | Evolution API, best of 3 runs | evolution-rust | Times better | evolution-rust, power-cut safe | Times better |
+| Measure | Evolution API, best of 5 runs | evolution-rust | Times better | evolution-rust, power-cut safe | Times better |
 |---|---:|---:|---:|---:|---:|
-| Messages stored per second | 56.86 | 2,972.43 | 52.3x | 983.52 | 17.3x |
-| CPU per stored message (ms) | 94.84 | 0.59 | 160.7x | 0.58 | 162.1x |
-| Webhook reply p99 (ms) | 932.16 | 20.41 | 45.7x | 58.16 | 16.0x |
-| Status reads per second | 2,245.91 | 32,730.66 | 14.6x | 29,823.42 | 13.3x |
-| CPU per status read (ms) | 1.22 | 0.11 | 10.6x | 0.13 | 9.6x |
-| Status read p99 (ms) | 44.83 | 2.98 | 15.0x | 3.33 | 13.5x |
-| Sends accepted per second | 322.24 | 8,275.46 | 25.7x | 1,038.92 | 3.2x |
-| CPU per send (ms) | 10.43 | 0.28 | 36.6x | 0.54 | 19.3x |
-| Send p99 (ms) | 252.29 | 10.37 | 24.3x | 51.42 | 4.9x |
-| Memory when idle (MB) | 242.27 | 12.80 | 18.9x | 12.73 | 19.0x |
-| Memory after load (MB) | 512.62 | 32.42 | 15.8x | 32.52 | 15.8x |
-| Start-up (s) | 12.72 | 0.01 | 1,021.3x | 0.02 | 626.3x |
-| Install size (MB) | 2,227.56 | 10.90 | 204.4x | 10.90 | 204.4x |
+| Messages stored per second | 56.86 | 5,279.35 | 92.8x | 894.33 | 15.7x |
+| CPU per stored message (ms) | 70.91 | 0.35 | 202.6x | 0.71 | 99.2x |
+| Webhook reply p99 (ms) | 932.16 | 24.12 | 38.7x | 57.54 | 16.2x |
+| Status reads per second | 2,245.91 | 74,819.66 | 33.3x | 59,613.89 | 26.5x |
+| CPU per status read (ms) | 1.20 | 0.05 | 24.0x | 0.05 | 24.0x |
+| Status read p99 (ms) | 44.83 | 1.45 | 30.8x | 2.13 | 21.0x |
+| Sends accepted per second | 322.24 | 8,882.59 | 27.6x | 1,061.36 | 3.3x |
+| CPU per send (ms) | 6.30 | 0.30 | 21.0x | 0.73 | 8.6x |
+| Send p99 (ms) | 218.48 | 17.42 | 12.5x | 47.44 | 4.6x |
+| Memory when idle (MB) | 238.70 | 13.48 | 17.7x | 13.72 | 17.4x |
+| Memory after load (MB) | 512.62 | 36.13 | 14.2x | 36.16 | 14.2x |
+| Start-up (s) | 8.18 | 0.01 | 673.4x | 0.01 | 648.8x |
+| Install size (MB) | 2,227.56 | 12.46 | 178.8x | 12.46 | 178.8x |
 
 ### What each side did
 
@@ -918,7 +918,7 @@ product surfaces on `main`.
 - **Native `whatsapp-rust` on a real number.** The native engine pairs by QR
   or phone number, stores incoming messages before it acknowledges them, and
   sends every chat action. No long run against a real number has been
-  recorded (#32), and incoming files are not kept yet (#35).
+  recorded, and no file has been downloaded from one yet (#32).
 - **A plugin layer.** Rules act on incoming messages and webhooks carry them
   to other services, but there is no registry for code that runs inside the
   process.
@@ -945,7 +945,8 @@ at startup.
 
 `WhatsAppEngine` methods: `instance_status`, `list_chats`, `get_messages`,
 `send_text`, `perform` (every chat action), `mark_read`, `set_presence`,
-`check_numbers`, `list_groups`, `pairing_qr` and `pairing_code`. One suite,
+`check_numbers`, `list_groups`, `fetch_media`, `pairing_qr` and
+`pairing_code`. One suite,
 `crates/core/tests/engine_conformance.rs`, runs against all three engines.
 
 | Engine | Selection | Behavior |
