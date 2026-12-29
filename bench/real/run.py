@@ -283,17 +283,31 @@ ROWS = [
 
 def main():
     out = Path(__file__).resolve().parent
-    if "--quick" in sys.argv:
-        # While tuning: compare with the last recorded Evolution API run, record nothing.
-        node = json.loads((out / "results.json").read_text())["evolution_api"]
-    else:
-        node = measure(Evolution())
+    quick = "--quick" in sys.argv
+    recorded = out / "results.json"
+    history = json.loads(recorded.read_text())["evolution_api_runs"] if recorded.exists() else []
+    if not quick:
+        history.append(measure(Evolution()))
+    # Its best figure from every recorded run, so noise on this machine never flatters us.
+    node = {name: (max if higher else min)(run[name] for run in history if name in run)
+            for _, name, higher in ROWS}
     rust, full = measure(Rust("normal")), measure(Rust("full"))
+    lines = render(node, rust, full, len(history))
+    if quick:
+        print("\n".join(lines[4 : 6 + len(ROWS)]))
+        return
+    (out / "results.md").write_text("\n".join(lines))
+    recorded.write_text(json.dumps({"evolution_api_runs": history, "evolution_rust": rust,
+                                    "evolution_rust_full": full}, indent=2) + "\n")
+    print("\n".join(lines))
+
+
+def render(node, rust, full, runs):
     lines = [
         "# evolution-rust vs Evolution API 2.3.7", "",
         f"{time.strftime('%Y-%m-%d', time.gmtime())}, {CLIENTS} clients, {MESSAGES} messages and {READS} reads "
-        f"per run, median of {REPEATS}. Regenerate with `bench/real/run.sh`.", "",
-        "| Measure | Evolution API | evolution-rust | Times better | evolution-rust, power-cut safe | Times better |",
+        f"per round, median of {REPEATS} rounds. Regenerate with `bench/real/run.sh`.", "",
+        f"| Measure | Evolution API, best of {runs} runs | evolution-rust | Times better | evolution-rust, power-cut safe | Times better |",
         "|---|---:|---:|---:|---:|---:|",
     ]
     for label, name, higher in ROWS:
@@ -309,21 +323,18 @@ def main():
         "- Evolution API stores the message, contact and chat in Postgres, and replies to the webhook before it",
         "  has stored them. evolution-rust checks the sender's secret, stores the message in SQLite and replies",
         "  after commit. Stored-per-second waits for the rows on both sides.",
-        "- By default evolution-rust survives a process crash, but a power cut can lose the last moments.",
+        "- For a send, Evolution API stores the message and evolution-rust stores an audit entry.",
+        "- By default evolution-rust survives a process crash, but a power cut can lose about the last second.",
         "  Postgres's defaults survive both, so the power-cut-safe column (`DATABASE_SYNCHRONOUS=full`) is the",
         "  like-for-like comparison.",
+        "- Evolution API's column takes its best figure from every recorded run, because its results moved a lot",
+        "  between runs on this machine. evolution-rust's columns are the latest run only.",
         "- The load generator runs on the same machine and takes CPU from both sides, which holds the faster one",
         "  back most. CPU per request does not depend on it, so it is the steadier comparison.",
         "- Memory is the API plus Postgres (unshared and shared memory, no file cache) against one process's RSS.",
         "- Evolution API carries more features in its image; size compares what you must deploy.", "",
     ]
-    if "--quick" in sys.argv:
-        print("\n".join(lines[4 : 6 + len(ROWS)]))
-        return
-    (out / "results.md").write_text("\n".join(lines))
-    (out / "results.json").write_text(json.dumps({"evolution_api": node, "evolution_rust": rust,
-                                                 "evolution_rust_full": full}, indent=2) + "\n")
-    print("\n".join(lines))
+    return lines
 
 
 if __name__ == "__main__":

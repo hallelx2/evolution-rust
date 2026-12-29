@@ -12,9 +12,9 @@ pluggable `WhatsAppEngine`. The default local engine is an in-memory mock.
 Production deployments typically proxy an existing Evolution API process, or
 compile the feature-flagged native `whatsapp-rust` 0.9 adapter.
 
-The PR #14 `./bench/run.sh` release binary is **8,865,864 bytes** (~8.5 MB)
-and already contains the eight-view Overseer SPA. Node is required only to
-rebuild `ui/`; the deployed process is the Rust binary plus SQLite.
+The release binary is about 11 MB and already contains the eight-view
+Overseer SPA. Node is required only to rebuild `ui/`; the deployed process
+is the Rust binary plus SQLite.
 
 Workspace version is `0.1.0`. License metadata is MIT (`Cargo.toml`). The
 repository currently ships without a separate `LICENSE` file.
@@ -27,14 +27,18 @@ hot path in one process: Tokio + Axum for HTTP, SQLx for SQLite WAL, and
 `rust-embed` for the SPA. The release profile uses thin LTO, one codegen
 unit, symbol stripping, and `panic = "abort"`.
 
-After PR #14 the hot path is:
+The hot path is:
 
 - Dedicated single-writer SQLite pool (one connection) plus a read-only WAL
   reader pool (four connections) so authenticated reads do not contend with
   writes.
 - Durable group-commit write coalescer for inbound webhook inserts and
-  audit-log appends. Callers return only after `COMMIT`. Idle single writes
-  take a direct writer-pool path with the same durability.
+  audit-log appends. Callers return only after `COMMIT`. A failed batch is
+  retried one write at a time, so a bad write fails only its own caller.
+- SQLite checkpoints run on a connection of their own once a second, so no
+  write waits for the disk to sync.
+- Subscriber deliveries are committed with the message and sent by a
+  background loop, so a slow subscriber never delays the inbound reply.
 - In-memory duplicate-webhook short-circuiting (`INBOUND_DEDUP_CAPACITY` =
   4096). `UNIQUE(instance_id, provider_message_id)` remains the durable
   source of truth.
@@ -488,7 +492,7 @@ embedded assets and reuses the compressed bytes from an in-process cache.
 - Rust toolchain meeting workspace `rust-version = "1.85"` (`rustfmt` and
   `clippy` for CI)
 - Node.js and npm, only to rebuild `ui/`
-- Python 3, to run `./bench/run.sh`
+- Python 3 and Docker, to run `./bench/real/run.sh`
 - Optional: Wrangler, `wasm32-unknown-unknown`, and `worker-build` to deploy
   `crates/mcp-worker`
 - Optional native engine: `libsqlite3-dev` and `pkg-config` (CI installs
@@ -569,6 +573,7 @@ Tracing also honors `RUST_LOG` through `EnvFilter::from_default_env()`.
 | `WHATSAPP_RUST_STORE_DIR` | `whatsapp-rust-sessions` | Directory for live native session databases |
 | `BOOTSTRAP_SECRET` | unset | Enables `POST /api/bootstrap` on an empty database |
 | `MCP_SERVICE_SECRET` | unset | When set, `POST /mcp` requires `X-Evolution-Service-Secret` |
+| `DATABASE_SYNCHRONOUS` | `normal` | `full` also survives a power cut, with slower writes |
 | `WORKER_DISABLED` | unset | `1` skips the paced outbound worker |
 | `WORKER_ERROR_SPIKE_THRESHOLD` | `3` | Consecutive send errors that open the per-instance circuit breaker |
 | `RUST_LOG` | tracing default | Log filter for `tracing-subscriber` |
@@ -580,10 +585,9 @@ Cloudflare Worker (`crates/mcp-worker/wrangler.toml` and `src/lib.rs`):
 | `UPSTREAM_URL` | `[vars]` | HTTPS origin of `evolution-server` |
 | `UPSTREAM_SERVICE_SECRET` | Wrangler secret (or var fallback) | Must match origin `MCP_SERVICE_SECRET` |
 
-Benchmark knobs (`bench/run.py`): `BENCH_LATENCY_SAMPLES` (default 40),
-`BENCH_BURST_MESSAGES` (default 200), optional `NODE_TARGET_URL`,
-`NODE_API_KEY` (default `bench-node-key`), `NODE_INSTANCE` (default
-`bench-1`).
+Benchmark knobs (`bench/real/run.py`): `BENCH_MESSAGES` (default 2000),
+`BENCH_READS` (4000), `BENCH_CLIENTS` (32), `BENCH_REPEATS` (3) and
+`BENCH_DISK` (folder for the SQLite file, default `~/.cache`).
 
 Per-instance webhook secrets are rotated with
 `POST /api/instances/{id}/webhook-secret`; they are not process env vars.
@@ -628,16 +632,16 @@ cargo test -p evolution-core --features native-whatsapp-rust
 ```
 
 `cargo test --workspace` does not rebuild `ui/`; keep `ui/dist/index.html`
-present (`crates/server/build.rs` panics if it is missing). The PR #14
-workspace run reported **85** passing tests.
+present (`crates/server/build.rs` panics if it is missing).
 
 ```bash
-./bench/run.sh
+./bench/real/run.sh           # about six minutes, needs Docker
+./bench/real/run.sh --quick   # evolution-rust only, against the last recorded run
 ```
 
-The driver builds `evolution-server` in release mode, starts it with the
-mock engine, starts `bench/node-baseline/server.js`, and writes
-`bench/results/latest.json` and `bench/results/latest.md`.
+This builds the release binary, runs the official Evolution API 2.3.7 image
+with Postgres, puts the same load on both, and writes
+`bench/real/results.md` and `bench/real/results.json`.
 
 ## REST API and webhook reference
 
@@ -715,7 +719,7 @@ Error bodies are `{ "error": "<code>", "message": "<text>" }` with codes
 | `GET` `POST` | `/api/tokens` | List metadata / issue (`scope`, optional `tenant_id`, `instance_id`, `name`, `expires_at`) |
 | `POST` | `/api/tokens/{token_id}/revoke` | Revoke and evict auth cache |
 | `GET` `POST` | `/api/webhooks/subscriptions` | Tenant subscriber URLs (`http://` or `https://`) |
-| `GET` | `/api/webhooks/deliveries` | Fan-out delivery attempts |
+| `GET` | `/api/webhooks/deliveries` | Deliveries with status, attempts and last error |
 | `POST` | `/api/instances/{instance_id}/webhook-secret` | Rotate; optional `{ "grace_hours": 24 }` |
 | `POST` | `/webhooks/evolution/{instance_id}` | Inbound Evolution events; HMAC or shared secret |
 | `POST` | `/api/bootstrap` | Empty-database init |
@@ -724,8 +728,14 @@ Inbound handler behavior: authenticate the instance, ignore events other
 than `messages.upsert` / `messages_upsert`, parse the JSON with borrowed
 string fields, short-circuit duplicates from the in-memory ring when
 possible, insert unique `(instance_id, provider_message_id)` rows through
-the durable write coalescer, then POST a normalized `messages.upsert`
-payload to each tenant subscription (up to 3 attempts).
+the durable write coalescer, and queue one delivery per tenant subscription
+in the same transaction.
+
+Deliveries POST a normalized `messages.upsert` payload. Each subscriber has
+its own lane, so a slow one delays only itself. A failed delivery is retried
+after 5 s, 30 s, 2 min, 10 min, 1 h and 6 h, then marked `failed`. Delivery
+is at least once: a repeat carries the same `id`, so receivers should drop
+an `id` they have already handled.
 
 ### Audit
 
@@ -742,95 +752,41 @@ payload to each tenant subscription (up to 3 attempts).
 
 ## Measured performance benchmarks
 
-These figures are the PR #14 `./bench/run.sh` measurements. After numbers
-match the committed `bench/results/latest.md` (generated
-`2026-12-26T17:15:50Z`). Before numbers are the same harness on `main` at
-`fce31c06`. Reproduce with `./bench/run.sh`.
+2026-12-29, 32 clients, 2000 messages and 4000 reads per round, median of 3 rounds. Regenerate with `bench/real/run.sh`.
 
-Methodology from that report:
+| Measure | Evolution API, best of 3 runs | evolution-rust | Times better | evolution-rust, power-cut safe | Times better |
+|---|---:|---:|---:|---:|---:|
+| Messages stored per second | 56.86 | 2,972.43 | 52.3x | 983.52 | 17.3x |
+| CPU per stored message (ms) | 94.84 | 0.59 | 160.7x | 0.58 | 162.1x |
+| Webhook reply p99 (ms) | 932.16 | 20.41 | 45.7x | 58.16 | 16.0x |
+| Status reads per second | 2,245.91 | 32,730.66 | 14.6x | 29,823.42 | 13.3x |
+| CPU per status read (ms) | 1.22 | 0.11 | 10.6x | 0.13 | 9.6x |
+| Status read p99 (ms) | 44.83 | 2.98 | 15.0x | 3.33 | 13.5x |
+| Sends accepted per second | 322.24 | 8,275.46 | 25.7x | 1,038.92 | 3.2x |
+| CPU per send (ms) | 10.43 | 0.28 | 36.6x | 0.54 | 19.3x |
+| Send p99 (ms) | 252.29 | 10.37 | 24.3x | 51.42 | 4.9x |
+| Memory when idle (MB) | 242.27 | 12.80 | 18.9x | 12.73 | 19.0x |
+| Memory after load (MB) | 512.62 | 32.42 | 15.8x | 32.52 | 15.8x |
+| Start-up (s) | 12.72 | 0.01 | 1,021.3x | 0.02 | 626.3x |
+| Install size (MB) | 2,227.56 | 10.90 | 204.4x | 10.90 | 204.4x |
 
-- Rust target: release `evolution-server` with `WHATSAPP_ENGINE=mock`
-- Node target: local `bench/node-baseline` unless `NODE_TARGET_URL` is set
-- Latency: sequential HTTP samples after one warmup; p50/p95/p99 use linear
-  interpolation (`BENCH_LATENCY_SAMPLES` default 40)
-- RSS: `/proc/<pid>/status` `VmRSS` after instance create (idle) and after
-  status+chat reads (active)
-- Burst: 200 sequential writes. Node uses `POST /webhook/messages`.
-  evolution-rust uses authenticated `POST /webhooks/evolution/{instance_id}`
-  after warming `/api/*`
-- Cold start: spawn process to first `/health` 200
-- Artifact size: release binary vs `node` executable plus the baseline script
+### What each side did
 
-### Before (`fce31c06`) vs after PR #14 vs Node baseline
-
-| Metric | Before (`fce31c06`) | After PR #14 | Node baseline |
-|---|---:|---:|---:|
-| Binary size (bytes) | 8,666,600 | 8,865,864 | 124,728,450 |
-| Cold start (ms) | 22.54 | 19.12 | 45.57 |
-| RSS 1 idle / active (KB) | 10,052 / 10,280 | 10,240 / 10,368 | 48,264 / 48,792 |
-| RSS 10 idle / active (KB) | 10,104 / 10,304 | 10,264 / 10,456 | 49,224 / 49,900 |
-| RSS 50 idle / active (KB) | 10,600 / 10,792 | 10,616 / 10,812 | 49,904 / 55,816 |
-| `instance_status` p50 / p95 / p99 (ms) | 0.46 / 0.66 / 0.81 | 0.19 / 0.22 / 0.28 | 0.28 / 0.84 / 1.38 |
-| `list_chats` p50 / p95 / p99 (ms) | 0.48 / 0.58 / 0.62 | 0.19 / 0.22 / 0.31 | 0.38 / 0.55 / 0.70 |
-| `get_messages` p50 / p95 / p99 (ms) | 0.33 / 0.44 / 0.47 | 0.20 / 0.23 / 0.26 | 0.40 / 0.62 / 0.64 |
-| `send_text` p50 / p95 / p99 (ms) | 0.60 / 0.75 / 0.77 | 0.41 / 0.49 / 0.59 | 0.29 / 0.52 / 0.64 |
-| Burst msgs/sec | 1,449.2 | 2,427.5 | 2,649.1 |
-| Burst CPU % | 79.7 | 72.8 | 79.5 |
-| Burst peak RSS (KB) | 10,488 | 11,236 | 57,816 |
-
-Read p50 speedups versus `fce31c06`: `instance_status` 2.4x, `list_chats`
-2.5x, `get_messages` 1.7x. Burst throughput rose 67.5% (1,449.2 → 2,427.5
-msgs/sec).
-
-### Cold start and footprint
-
-| Target | Cold start (ms) | Artifact bytes |
-|---|---:|---:|
-| evolution-rust | 19.12 | 8,865,864 |
-| Node baseline | 45.57 | 124,728,450 |
-
-The Rust release binary is ~8.5 MB versus the Node baseline artifact at
-124.7 MB. Cold start fell from 22.54 ms on `fce31c06` to 19.12 ms.
-
-### RSS scaling (KB)
-
-| Instances | Rust idle | Rust active | Node idle | Node active |
-|---:|---:|---:|---:|---:|
-| 1 | 10,240 | 10,368 | 48,264 | 48,792 |
-| 10 | 10,264 | 10,456 | 49,224 | 49,900 |
-| 50 | 10,616 | 10,812 | 49,904 | 55,816 |
-
-At 50 instances the Rust process active RSS is **10,812 KB** (~10.6 MB),
-versus Node **55,816 KB**.
-
-### Request latency (ms)
-
-| Operation | Rust p50 | Rust p95 | Rust p99 | Node p50 | Node p95 | Node p99 |
-|---|---:|---:|---:|---:|---:|---:|
-| instance_status | 0.19 | 0.22 | 0.28 | 0.28 | 0.84 | 1.38 |
-| list_chats | 0.19 | 0.22 | 0.31 | 0.38 | 0.55 | 0.70 |
-| get_messages | 0.20 | 0.23 | 0.26 | 0.40 | 0.62 | 0.64 |
-| send_text | 0.41 | 0.49 | 0.59 | 0.29 | 0.52 | 0.64 |
-
-Rust p50 and p99 on these four operations stay under 1 ms. `send_text`
-writes SQLite; the Node baseline send path is in-memory, so Node p50 is
-lower on that one operation.
-
-### Inbound / write burst
-
-| Target | msgs/sec | CPU % | Peak RSS KB |
-|---|---:|---:|---:|
-| evolution-rust | 2,427.5 | 72.8 | 11,236 |
-| Node baseline | 2,649.1 | 79.5 | 57,816 |
-
-The Rust burst path authenticates HMAC and durably writes SQLite. After
-PR #14 it reaches 2,427.5 msgs/sec (+67.5% versus `fce31c06`) at 72.8% CPU
-and 11,236 KB peak RSS. The Node baseline in-memory webhook handler
-records 2,649.1 msgs/sec at 79.5% CPU and 57,816 KB peak RSS.
-
-Remote Evolution API mode (`NODE_TARGET_URL`) still measures request
-latency and health. Process RSS, CPU, and cold start stay local-only
-because they need a PID on the bench machine.
+- Neither side was connected to WhatsApp. Real sends are paced by WhatsApp and by the anti-ban rules,
+  so send throughput here is server overhead, not messages you could safely send.
+- Evolution API stores the message, contact and chat in Postgres, and replies to the webhook before it
+  has stored them. evolution-rust checks the sender's secret, stores the message in SQLite and replies
+  after commit. Stored-per-second waits for the rows on both sides.
+- For a send, Evolution API stores the message and evolution-rust stores an audit entry.
+- By default evolution-rust survives a process crash, but a power cut can lose about the last second.
+  Postgres's defaults survive both, so the power-cut-safe column (`DATABASE_SYNCHRONOUS=full`) is the
+  like-for-like comparison.
+- Evolution API's column takes its best figure from every recorded run, because its results moved a lot
+  between runs on this machine. evolution-rust's columns are the latest run only.
+- The load generator runs on the same machine and takes CPU from both sides, which holds the faster one
+  back most. CPU per request does not depend on it, so it is the steadier comparison.
+- Memory is the API plus Postgres (unshared and shared memory, no file cache) against one process's RSS.
+- Evolution API carries more features in its image; size compares what you must deploy.
 
 ## Roadmap / planned extras
 
@@ -856,12 +812,14 @@ product surfaces on `main`.
 `Store::connect` opens a dedicated single-writer SQLite pool (one
 connection) and a read-only WAL reader pool (four connections). File
 databases enable WAL, foreign keys, a 5-second busy timeout,
-`synchronous = NORMAL`, an 8,000-page cache, in-memory temp storage, and a
+`synchronous = NORMAL`, an 8 MB cache, in-memory temp storage, and a
 32 MiB mmap. In-memory SQLite shares the writer pool because private
 `:memory:` databases are per-connection. Inbound webhook inserts and
 audit-log appends go through a durable group-commit write coalescer:
-callers wait until `COMMIT`. Idle single writes take a direct writer-pool
-path with the same durability. Duplicate inbound webhooks can short-circuit
+callers wait until `COMMIT`. A process crash loses nothing that was
+acknowledged; a power cut can lose about the last second. Set
+`DATABASE_SYNCHRONOUS=full` to survive that too, at the cost shown in the
+benchmark. Duplicate inbound webhooks can short-circuit
 from an in-memory ring (`INBOUND_DEDUP_CAPACITY` = 4096);
 `UNIQUE(instance_id, provider_message_id)` remains the durable source of
 truth. Migrations live in `crates/core/migrations/` and run automatically
