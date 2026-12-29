@@ -751,6 +751,10 @@ struct HungEngine {
 
 #[async_trait::async_trait]
 impl evolution_core::WhatsAppEngine for HungEngine {
+    fn kind(&self) -> evolution_core::EngineKind {
+        evolution_core::EngineKind::Mock
+    }
+
     async fn instance_status(
         &self,
         name: &str,

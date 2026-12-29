@@ -43,7 +43,6 @@ pub(crate) struct CreateInstanceBody {
     tenant_id: Option<String>,
     name: String,
     engine_name: Option<String>,
-    engine: Option<String>,
 }
 
 pub(crate) async fn create_instance_route(
@@ -53,7 +52,7 @@ pub(crate) async fn create_instance_route(
 ) -> ApiResult<(StatusCode, Json<WhatsAppInstance>)> {
     require_admin(&auth)?;
     let tenant_id = resolve_tenant(&auth, body.tenant_id.as_deref())?;
-    let engine_kind = body.engine.as_deref().unwrap_or("mock");
+    let engine_kind = state.engine.kind();
     let chosen = body
         .engine_name
         .as_deref()
@@ -64,7 +63,7 @@ pub(crate) async fn create_instance_route(
         let (store, name) = (&state.store, &body.name);
         async move {
             store
-                .create_instance_with_kind(auth.scope, tenant_id, name, &engine_name, engine_kind)
+                .create_instance(auth.scope, tenant_id, name, &engine_name, engine_kind)
                 .await
         }
     };

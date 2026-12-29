@@ -113,7 +113,9 @@ async fn overseer_and_tenant_admin_can_register_multiple_whatsapp_numbers() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
-    assert_eq!(created["engine_kind"], "evolution");
+    // The server has one engine. An older client that still names one is
+    // answered with the engine the number really uses.
+    assert_eq!(created["engine_kind"], "mock");
 
     let (status, native) = request(
         &fixture.app,
@@ -127,7 +129,20 @@ async fn overseer_and_tenant_admin_can_register_multiple_whatsapp_numbers() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{native}");
-    assert_eq!(native["engine_kind"], "whatsapp-rust");
+    assert_eq!(native["engine_kind"], "mock");
+
+    for blank in ["", "   "] {
+        let (status, refused) = request(
+            &fixture.app,
+            "POST",
+            "/api/instances",
+            &fixture.tenant_a,
+            Some(json!({ "name": blank })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert_eq!(refused["message"], "name is required");
+    }
 
     let (status, qr) = request(
         &fixture.app,

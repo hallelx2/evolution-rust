@@ -33,6 +33,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     let selection = engine_from_env().await.map_err(|err| err.to_string())?;
+    store.record_engine_kind(selection.kind).await?;
     let mut state = AppState::from_selection(store.clone(), selection);
     state.connect_native_inbound();
     if let Some(mock) = &state.mock_engine {

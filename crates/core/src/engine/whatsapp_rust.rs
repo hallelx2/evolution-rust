@@ -400,6 +400,10 @@ impl WhatsappRustEngine {
 
 #[async_trait]
 impl WhatsAppEngine for WhatsappRustEngine {
+    fn kind(&self) -> super::EngineKind {
+        super::EngineKind::WhatsappRust
+    }
+
     async fn instance_status(&self, instance_name: &str) -> Result<InstanceStatus, EngineError> {
         self.transport.instance_status(instance_name).await
     }

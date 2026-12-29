@@ -30,9 +30,9 @@ echo "BOOTSTRAP_SECRET=$(openssl rand -hex 24)" >> .env
 docker compose up -d
 ```
 
-Open `http://localhost:8080`, choose **New server? Set it up**, and enter the
-secret from `.env`. The token it shows once is how you sign in. Then add an
-instance and scan its QR code.
+Open `http://localhost:8080`. A new server opens on setup: enter the secret
+from `.env`. The token it shows once, starting with `evr_`, is how you sign in.
+Then choose **Pair number** and scan the QR code.
 
 Or without Compose:
 
@@ -708,7 +708,8 @@ with Postgres, puts the same load on both, and writes
 ## REST API and webhook reference
 
 Authenticated routes require `Authorization: Bearer evr_…`. Public routes
-are `GET /health`, `POST /api/bootstrap` (when `BOOTSTRAP_SECRET` is set),
+are `GET /health`, `GET /api/bootstrap`, `POST /api/bootstrap` (when
+`BOOTSTRAP_SECRET` is set),
 and `POST /webhooks/evolution/{instance_id}`.
 
 Error bodies are `{ "error": "<code>", "message": "<text>" }` with codes
@@ -724,7 +725,7 @@ Error bodies are `{ "error": "<code>", "message": "<text>" }` with codes
 | `GET` `POST` | `/api/tenants` | List / create tenants |
 | `GET` | `/api/tenants/{tenant_id}` | One tenant |
 | `GET` `POST` | `/api/tenants/{tenant_id}/instances` | List / create (`name`, `engine_name`) |
-| `GET` `POST` | `/api/instances` | List visible instances; `POST` pairs a number (`name`, optional `engine`, `engine_name`, `tenant_id`) |
+| `GET` `POST` | `/api/instances` | List visible instances; `POST` pairs a number (`name`, optional `engine_name`, `tenant_id`). The engine is the server's own, from `WHATSAPP_ENGINE` |
 | `GET` | `/api/instances/{instance_id}` | Instance record |
 | `GET` | `/api/instances/{instance_id}/status` | Engine connection state |
 | `GET` | `/api/instances/{instance_id}/qr` | Pairing QR / code |
@@ -891,6 +892,7 @@ its removal. Every action, and every reply held back, is in the audit log as
 | `GET` | `/api/webhooks/deliveries` | Deliveries with status, attempts and last error. Optional `tenant_id`, `limit`, `before` |
 | `POST` | `/api/instances/{instance_id}/webhook-secret` | Rotate; optional `{ "grace_hours": 24 }` |
 | `POST` | `/webhooks/evolution/{instance_id}` | Inbound Evolution events; HMAC or shared secret |
+| `GET` | `/api/bootstrap` | Public. `{ "needs_setup": true }` until the first organization exists |
 | `POST` | `/api/bootstrap` | Empty-database init |
 
 Inbound handler behavior: authenticate the instance, ignore events other

@@ -27,6 +27,7 @@ pub use whatsapp_rust::{NativeTransport, SimulatedTransport, WhatsappRustEngine}
 /// instance name only after the control plane has resolved ownership.
 #[async_trait]
 pub trait WhatsAppEngine: Send + Sync {
+    fn kind(&self) -> EngineKind;
     async fn instance_status(&self, instance_name: &str) -> Result<InstanceStatus, EngineError>;
     async fn list_chats(&self, instance_name: &str) -> Result<Vec<Chat>, EngineError>;
     async fn get_messages(
@@ -113,6 +114,14 @@ pub enum EngineKind {
 }
 
 impl EngineKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mock => "mock",
+            Self::Evolution => "evolution",
+            Self::WhatsappRust => "whatsapp-rust",
+        }
+    }
+
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim() {
             "mock" => Ok(Self::Mock),

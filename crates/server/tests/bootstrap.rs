@@ -27,6 +27,24 @@ async fn set_up(server: &axum::Router, secret: &str) -> (StatusCode, Value) {
     (status, serde_json::from_slice(&bytes).unwrap())
 }
 
+async fn needs_setup(server: &axum::Router) -> Value {
+    let request = Request::get("/api/bootstrap").body(Body::empty()).unwrap();
+    let response = server.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[tokio::test]
+async fn a_server_says_it_needs_setup_until_it_is_set_up() {
+    let server = server(Some("right")).await;
+    assert_eq!(needs_setup(&server).await, json!({ "needs_setup": true }));
+    set_up(&server, "wrong").await;
+    assert_eq!(needs_setup(&server).await, json!({ "needs_setup": true }));
+    set_up(&server, "right").await;
+    assert_eq!(needs_setup(&server).await, json!({ "needs_setup": false }));
+}
+
 #[tokio::test]
 async fn only_the_secret_sets_a_server_up_and_only_once() {
     let server = server(Some("right")).await;
