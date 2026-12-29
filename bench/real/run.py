@@ -218,7 +218,17 @@ class Rust:
         return RUST_BIN.stat().st_size / 1e6
 
 
+def timed_cpu(target, load_once):
+    """Run a load and return its result with the server CPU used per request."""
+    before = target.cpu()
+    result = load_once()
+    return result, (target.cpu() - before) * 1000 / result["ok"]
+
+
 def measure(target):
+    # Let the disk finish what the last run left behind.
+    os.sync()
+    time.sleep(5)
     target.start()
     try:
         time.sleep(2)
@@ -237,11 +247,13 @@ def measure(target):
                 time.sleep(0.01)
             stored_s = time.perf_counter() - began
             used = target.cpu() - cpu
-            status, send = target.status(), target.send()
+            status, status_cpu = timed_cpu(target, target.status)
+            send, send_cpu = timed_cpu(target, target.send)
             runs.append({
                 "stored_per_s": MESSAGES / stored_s, "ingest_p99_ms": replies["p99_ms"],
                 "cpu_ms_per_message": used * 1000 / MESSAGES,
                 "status_per_s": status["rps"], "status_p99_ms": status["p99_ms"],
+                "cpu_ms_per_status": status_cpu, "cpu_ms_per_send": send_cpu,
                 "send_per_s": send["rps"], "send_p99_ms": send["p99_ms"],
             })
         for name in runs[0]:
@@ -257,8 +269,10 @@ ROWS = [
     ("CPU per stored message (ms)", "cpu_ms_per_message", False),
     ("Webhook reply p99 (ms)", "ingest_p99_ms", False),
     ("Status reads per second", "status_per_s", True),
+    ("CPU per status read (ms)", "cpu_ms_per_status", False),
     ("Status read p99 (ms)", "status_p99_ms", False),
     ("Sends accepted per second", "send_per_s", True),
+    ("CPU per send (ms)", "cpu_ms_per_send", False),
     ("Send p99 (ms)", "send_p99_ms", False),
     ("Memory when idle (MB)", "idle_mb", False),
     ("Memory after load (MB)", "busy_mb", False),
@@ -298,6 +312,8 @@ def main():
         "- By default evolution-rust survives a process crash, but a power cut can lose the last moments.",
         "  Postgres's defaults survive both, so the power-cut-safe column (`DATABASE_SYNCHRONOUS=full`) is the",
         "  like-for-like comparison.",
+        "- The load generator runs on the same machine and takes CPU from both sides, which holds the faster one",
+        "  back most. CPU per request does not depend on it, so it is the steadier comparison.",
         "- Memory is the API plus Postgres (unshared and shared memory, no file cache) against one process's RSS.",
         "- Evolution API carries more features in its image; size compares what you must deploy.", "",
     ]

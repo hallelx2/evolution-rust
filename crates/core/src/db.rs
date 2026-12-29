@@ -8,6 +8,8 @@ use crate::error::{CoreError, Result};
 
 const READER_CONNECTIONS: u32 = 4;
 const WRITER_CONNECTIONS: u32 = 1;
+/// How often the background connection copies the WAL into the database file.
+const CHECKPOINT_EVERY: Duration = Duration::from_secs(1);
 
 pub(crate) fn is_memory_url(database_url: &str) -> bool {
     database_url.contains(":memory:") || database_url.contains("mode=memory")
@@ -34,7 +36,9 @@ fn base_options(database_url: &str, memory: bool) -> Result<SqliteConnectOptions
         .synchronous(synchronous()?)
         .pragma("cache_size", "-8000")
         .pragma("temp_store", "MEMORY")
-        .pragma("wal_autocheckpoint", "1000")
+        // A checkpoint syncs the disk, about 100 ms, inside whichever commit
+        // triggers it. `spawn_checkpointer` does it instead; this is the backstop.
+        .pragma("wal_autocheckpoint", "16000")
         .disable_statement_logging();
     if !memory {
         options = options
@@ -67,6 +71,28 @@ pub(crate) async fn open_reader(database_url: &str, writer: &SqlitePool) -> Resu
         .connect_with(options)
         .await?;
     Ok(pool)
+}
+
+/// Checkpoint from a connection of its own, so that no write waits for the disk.
+/// Passive: it never blocks a writer or a reader. Stops with the writer pool.
+pub(crate) async fn spawn_checkpointer(database_url: &str, writer: &SqlitePool) -> Result<()> {
+    if is_memory_url(database_url) {
+        return Ok(());
+    }
+    let mut conn = base_options(database_url, false)?.connect().await?;
+    let writer = writer.clone();
+    tokio::spawn(async move {
+        while !writer.is_closed() {
+            tokio::time::sleep(CHECKPOINT_EVERY).await;
+            if let Err(err) = sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
+                .execute(&mut conn)
+                .await
+            {
+                tracing::warn!("background checkpoint failed: {err}");
+            }
+        }
+    });
+    Ok(())
 }
 
 pub(crate) async fn migrate_if_needed(pool: &SqlitePool) -> Result<()> {

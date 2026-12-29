@@ -31,7 +31,8 @@ async fn fresh_sqlite_applies_timestamped_migrations_in_order() {
             20261226000005,
             20261226000006,
             20261229000007,
-            20261229000008
+            20261229000008,
+            20261229000009
         ]
     );
 
