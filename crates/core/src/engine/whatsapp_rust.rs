@@ -5,7 +5,8 @@ use async_trait::async_trait;
 use tokio::sync::Mutex;
 
 use super::{
-    Chat, EngineError, InboundEvent, InboundSink, InstanceStatus, Message, PairingCode, PairingQr,
+    outgoing, Chat, EngineError, Group, InboundEvent, InboundSink, InstanceStatus, Message,
+    MessageKey, NumberCheck, Outgoing, PairingCode, PairingQr, Performed, Presence,
     SendTextRequest, SentMessage, SinkError, WhatsAppEngine,
 };
 
@@ -31,6 +32,30 @@ pub trait NativeTransport: Send + Sync {
         instance_name: &str,
         request: SendTextRequest,
     ) -> Result<SentMessage, EngineError>;
+    async fn perform(
+        &self,
+        instance_name: &str,
+        to: &str,
+        action: &Outgoing,
+    ) -> Result<Performed, EngineError>;
+    async fn mark_read(
+        &self,
+        instance_name: &str,
+        to: &str,
+        messages: &[MessageKey],
+    ) -> Result<(), EngineError>;
+    async fn set_presence(
+        &self,
+        instance_name: &str,
+        to: &str,
+        presence: Presence,
+    ) -> Result<(), EngineError>;
+    async fn check_numbers(
+        &self,
+        instance_name: &str,
+        numbers: &[String],
+    ) -> Result<Vec<NumberCheck>, EngineError>;
+    async fn list_groups(&self, instance_name: &str) -> Result<Vec<Group>, EngineError>;
     async fn pairing_qr(&self, instance_name: &str) -> Result<PairingQr, EngineError>;
     async fn pairing_code(
         &self,
@@ -49,6 +74,7 @@ struct InstanceData {
     state: String,
     chats: Vec<Chat>,
     messages: HashMap<String, Vec<Message>>,
+    actions: usize,
 }
 
 /// In-process WhatsApp session stand-in. No sockets, pairing, or credentials.
@@ -129,7 +155,7 @@ impl NativeTransport for SimulatedTransport {
         let data = guard
             .get_mut(instance_name)
             .ok_or_else(|| EngineError::UnknownInstance(instance_name.to_string()))?;
-        let chat_id = normalize_chat_id(&request.to);
+        let chat_id = outgoing::chat_id(&request.to);
         let id = format!(
             "wa-rust-{}",
             data.messages.values().map(Vec::len).sum::<usize>() + 1
@@ -157,6 +183,74 @@ impl NativeTransport for SimulatedTransport {
             chat_id,
             text: request.text,
         })
+    }
+
+    async fn perform(
+        &self,
+        instance_name: &str,
+        to: &str,
+        action: &Outgoing,
+    ) -> Result<Performed, EngineError> {
+        let mut guard = self.inner.lock().await;
+        let data = guard
+            .get_mut(instance_name)
+            .ok_or_else(|| EngineError::UnknownInstance(instance_name.to_string()))?;
+        data.actions += 1;
+        let id = format!("wa-rust-action-{}", data.actions);
+        outgoing::apply(&mut data.messages, &mut data.chats, id, to, action)
+    }
+
+    async fn mark_read(
+        &self,
+        instance_name: &str,
+        to: &str,
+        _messages: &[MessageKey],
+    ) -> Result<(), EngineError> {
+        let mut guard = self.inner.lock().await;
+        let data = guard
+            .get_mut(instance_name)
+            .ok_or_else(|| EngineError::UnknownInstance(instance_name.to_string()))?;
+        let chat_id = outgoing::chat_id(to);
+        for chat in data
+            .chats
+            .iter_mut()
+            .filter(|chat| chat.remote_jid == chat_id)
+        {
+            chat.unread_count = Some(0);
+        }
+        Ok(())
+    }
+
+    async fn set_presence(
+        &self,
+        instance_name: &str,
+        _to: &str,
+        _presence: Presence,
+    ) -> Result<(), EngineError> {
+        self.instance_status(instance_name).await.map(|_| ())
+    }
+
+    async fn check_numbers(
+        &self,
+        instance_name: &str,
+        numbers: &[String],
+    ) -> Result<Vec<NumberCheck>, EngineError> {
+        self.instance_status(instance_name).await?;
+        Ok(outgoing::plausible_numbers(numbers))
+    }
+
+    async fn list_groups(&self, instance_name: &str) -> Result<Vec<Group>, EngineError> {
+        let chats = self.list_chats(instance_name).await?;
+        let groups = chats
+            .into_iter()
+            .filter(|chat| chat.remote_jid.ends_with("@g.us"));
+        Ok(groups
+            .map(|chat| Group {
+                id: chat.remote_jid,
+                subject: chat.name,
+                size: None,
+            })
+            .collect())
     }
 
     async fn pairing_qr(&self, instance_name: &str) -> Result<PairingQr, EngineError> {
@@ -197,6 +291,7 @@ impl NativeTransport for SimulatedTransport {
                 state: state.to_string(),
                 chats: Vec::new(),
                 messages: HashMap::new(),
+                actions: 0,
             },
         );
     }
@@ -309,6 +404,43 @@ impl WhatsAppEngine for WhatsappRustEngine {
         self.transport.send_text(instance_name, request).await
     }
 
+    async fn perform(
+        &self,
+        instance_name: &str,
+        to: &str,
+        action: &Outgoing,
+    ) -> Result<Performed, EngineError> {
+        self.transport.perform(instance_name, to, action).await
+    }
+    async fn mark_read(
+        &self,
+        instance_name: &str,
+        to: &str,
+        messages: &[MessageKey],
+    ) -> Result<(), EngineError> {
+        self.transport.mark_read(instance_name, to, messages).await
+    }
+    async fn set_presence(
+        &self,
+        instance_name: &str,
+        to: &str,
+        presence: Presence,
+    ) -> Result<(), EngineError> {
+        self.transport
+            .set_presence(instance_name, to, presence)
+            .await
+    }
+    async fn check_numbers(
+        &self,
+        instance_name: &str,
+        numbers: &[String],
+    ) -> Result<Vec<NumberCheck>, EngineError> {
+        self.transport.check_numbers(instance_name, numbers).await
+    }
+    async fn list_groups(&self, instance_name: &str) -> Result<Vec<Group>, EngineError> {
+        self.transport.list_groups(instance_name).await
+    }
+
     async fn pairing_qr(&self, instance_name: &str) -> Result<PairingQr, EngineError> {
         self.transport.pairing_qr(instance_name).await
     }
@@ -319,13 +451,5 @@ impl WhatsAppEngine for WhatsappRustEngine {
         phone: &str,
     ) -> Result<PairingCode, EngineError> {
         self.transport.pairing_code(instance_name, phone).await
-    }
-}
-
-pub(crate) fn normalize_chat_id(to: &str) -> String {
-    if to.contains('@') {
-        to.to_string()
-    } else {
-        format!("{to}@s.whatsapp.net")
     }
 }

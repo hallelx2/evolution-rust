@@ -5,8 +5,8 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 
 use super::{
-    Chat, EngineError, InstanceStatus, Message, PairingQr, SendTextRequest, SentMessage,
-    WhatsAppEngine,
+    outgoing, Chat, EngineError, Group, InstanceStatus, Message, MessageKey, NumberCheck, Outgoing,
+    PairingQr, Performed, Presence, SendTextRequest, SentMessage, WhatsAppEngine,
 };
 
 #[derive(Debug, Default, Clone)]
@@ -15,6 +15,7 @@ struct InstanceData {
     chats: Vec<Chat>,
     messages: HashMap<String, Vec<Message>>,
     fail_sends: bool,
+    actions: usize,
 }
 
 /// Deterministic in-memory engine for tests and local development.
@@ -37,6 +38,7 @@ impl MockEngine {
                 chats: Vec::new(),
                 messages: HashMap::new(),
                 fail_sends: false,
+                actions: 0,
             },
         );
     }
@@ -174,6 +176,79 @@ impl WhatsAppEngine for MockEngine {
             chat_id,
             text: request.text,
         })
+    }
+
+    async fn perform(
+        &self,
+        instance_name: &str,
+        to: &str,
+        action: &Outgoing,
+    ) -> Result<Performed, EngineError> {
+        let mut guard = self.inner.lock();
+        let data = guard
+            .get_mut(instance_name)
+            .ok_or_else(|| EngineError::UnknownInstance(instance_name.to_string()))?;
+        if data.fail_sends {
+            return Err(EngineError::Http(format!(
+                "mock send failure for {instance_name}"
+            )));
+        }
+        data.actions += 1;
+        let id = format!("mock-action-{}", data.actions);
+        outgoing::apply(&mut data.messages, &mut data.chats, id, to, action)
+    }
+
+    async fn mark_read(
+        &self,
+        instance_name: &str,
+        to: &str,
+        _messages: &[MessageKey],
+    ) -> Result<(), EngineError> {
+        let mut guard = self.inner.lock();
+        let data = guard
+            .get_mut(instance_name)
+            .ok_or_else(|| EngineError::UnknownInstance(instance_name.to_string()))?;
+        let chat_id = outgoing::chat_id(to);
+        for chat in data
+            .chats
+            .iter_mut()
+            .filter(|chat| chat.remote_jid == chat_id)
+        {
+            chat.unread_count = Some(0);
+        }
+        Ok(())
+    }
+
+    async fn set_presence(
+        &self,
+        instance_name: &str,
+        _to: &str,
+        _presence: Presence,
+    ) -> Result<(), EngineError> {
+        self.instance_status(instance_name).await.map(|_| ())
+    }
+
+    async fn check_numbers(
+        &self,
+        instance_name: &str,
+        numbers: &[String],
+    ) -> Result<Vec<NumberCheck>, EngineError> {
+        self.instance_status(instance_name).await?;
+        Ok(outgoing::plausible_numbers(numbers))
+    }
+
+    async fn list_groups(&self, instance_name: &str) -> Result<Vec<Group>, EngineError> {
+        let chats = self.list_chats(instance_name).await?;
+        let groups = chats
+            .into_iter()
+            .filter(|chat| chat.remote_jid.ends_with("@g.us"));
+        Ok(groups
+            .map(|chat| Group {
+                id: chat.remote_jid,
+                subject: chat.name,
+                size: None,
+            })
+            .collect())
     }
 
     async fn pairing_qr(&self, instance_name: &str) -> Result<PairingQr, EngineError> {

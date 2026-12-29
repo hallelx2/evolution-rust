@@ -2,11 +2,11 @@
 //! `MockEngine`, `EvolutionAdapter` (wiremock), and `WhatsappRustEngine`.
 
 use evolution_core::{
-    Chat, EngineError, EvolutionAdapter, Message, MockEngine, SendTextRequest, WhatsAppEngine,
-    WhatsappRustEngine,
+    Chat, EngineError, EvolutionAdapter, Message, MessageKey, MockEngine, Outgoing, Presence,
+    SendTextRequest, WhatsAppEngine, WhatsappRustEngine,
 };
 use serde_json::json;
-use wiremock::matchers::{header, method, path};
+use wiremock::matchers::{header, method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const INSTANCE: &str = "acme-line";
@@ -75,6 +75,104 @@ async fn assert_send(engine: &dyn WhatsAppEngine, expected_id: &str) {
     assert_eq!(sent.text, "hello from rust");
 }
 
+/// One of everything, on the seeded chat. The last one deletes `own`, a
+/// message sent earlier, after editing it.
+fn every_action(own: &str) -> Vec<Outgoing> {
+    let file = |kind: &str, mimetype: &str| {
+        json!({ "type": "media", "kind": kind, "mimetype": mimetype, "data": "aGVsbG8=",
+                "caption": "a file", "file_name": "file.bin" })
+    };
+    let theirs = json!({ "id": "msg-1" });
+    [
+        json!({ "type": "text", "text": "hi" }),
+        json!({ "type": "reply", "text": "yes", "to": theirs, "quoted_text": "hello" }),
+        file("image", "image/png"),
+        file("video", "video/mp4"),
+        file("audio", "audio/mpeg"),
+        file("voice", "audio/ogg; codecs=opus"),
+        file("document", "application/pdf"),
+        file("sticker", "image/webp"),
+        json!({ "type": "location", "latitude": 7.4, "longitude": 3.9, "name": "Ibadan" }),
+        json!({ "type": "contact", "name": "Ada", "phone": "+234 801 234 5678" }),
+        json!({ "type": "poll", "question": "When?", "options": ["Mon", "Tue"], "choices": 1 }),
+        json!({ "type": "reaction", "message": theirs, "emoji": "+" }),
+        json!({ "type": "edit", "message_id": own, "text": "fixed" }),
+        json!({ "type": "delete", "message": { "id": own, "from_me": true } }),
+    ]
+    .into_iter()
+    .map(|raw| serde_json::from_value(raw).unwrap())
+    .collect()
+}
+
+async fn assert_actions(engine: &dyn WhatsAppEngine) {
+    let hello = SendTextRequest {
+        to: CHAT_ID.into(),
+        text: "helo".into(),
+    };
+    let own = engine.send_text(INSTANCE, hello).await.unwrap().id;
+    for action in every_action(&own) {
+        // The number as a person writes it, and the chat id, reach one chat.
+        for to in ["+55 11 99999-9999", CHAT_ID] {
+            if to == CHAT_ID && matches!(action, Outgoing::Delete { .. }) {
+                continue;
+            }
+            let done = engine.perform(INSTANCE, to, &action).await;
+            let done = done.unwrap_or_else(|err| panic!("{}: {err}", action.kind()));
+            assert!(!done.id.is_empty(), "{}", action.kind());
+            assert_eq!(done.chat_id, CHAT_ID, "{}", action.kind());
+        }
+    }
+
+    let text = Outgoing::Text { text: "hi".into() };
+    assert!(engine
+        .perform("missing-line", CHAT_ID, &text)
+        .await
+        .is_err());
+    for nobody in ["", "abc", "@s.whatsapp.net"] {
+        let refused = engine.perform(INSTANCE, nobody, &text).await;
+        assert!(
+            matches!(refused, Err(EngineError::Invalid(_))),
+            "{nobody:?}"
+        );
+    }
+    let empty = Outgoing::Text { text: " ".into() };
+    let refused = engine.perform(INSTANCE, CHAT_ID, &empty).await;
+    assert!(matches!(refused, Err(EngineError::Invalid(_))));
+
+    let key: MessageKey = serde_json::from_value(json!({ "id": "msg-1" })).unwrap();
+    engine.mark_read(INSTANCE, CHAT_ID, &[key]).await.unwrap();
+    for presence in [Presence::Typing, Presence::Recording, Presence::Paused] {
+        engine
+            .set_presence(INSTANCE, CHAT_ID, presence)
+            .await
+            .unwrap();
+    }
+
+    let numbers = ["+55 11 99999-9999".to_string(), "12".to_string()];
+    let checked = engine.check_numbers(INSTANCE, &numbers).await.unwrap();
+    assert_eq!(checked.len(), 2);
+    assert_eq!(checked[0].number, numbers[0]);
+    assert!(checked[0].exists);
+    assert_eq!(checked[0].chat_id.as_deref(), Some(CHAT_ID));
+    assert!(!checked[1].exists);
+    assert_eq!(checked[1].chat_id, None);
+}
+
+async fn assert_groups(engine: &dyn WhatsAppEngine) {
+    let groups = engine.list_groups(INSTANCE).await.unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].id, "120363@g.us");
+    assert_eq!(groups[0].subject.as_deref(), Some("Team"));
+}
+
+fn seeded_group() -> Chat {
+    Chat {
+        remote_jid: "120363@g.us".into(),
+        name: Some("Team".into()),
+        unread_count: None,
+    }
+}
+
 async fn assert_unknown_instance(engine: &dyn WhatsAppEngine) {
     assert!(
         engine.instance_status("missing-line").await.is_err(),
@@ -112,6 +210,9 @@ async fn mock_engine_satisfies_contract() {
 
     assert_reads(&engine).await;
     assert_send(&engine, "mock-2").await;
+    assert_actions(&engine).await;
+    engine.seed_chat(INSTANCE, seeded_group()).await;
+    assert_groups(&engine).await;
     assert_unknown_instance(&engine).await;
     match engine.instance_status("missing-line").await {
         Err(EngineError::UnknownInstance(name)) => assert_eq!(name, "missing-line"),
@@ -128,6 +229,9 @@ async fn whatsapp_rust_engine_satisfies_contract() {
 
     assert_reads(&engine).await;
     assert_send(&engine, "wa-rust-2").await;
+    assert_actions(&engine).await;
+    engine.seed_chat(INSTANCE, seeded_group()).await;
+    assert_groups(&engine).await;
     assert_unknown_instance(&engine).await;
     match engine.list_chats("missing-line").await {
         Err(EngineError::UnknownInstance(name)) => assert_eq!(name, "missing-line"),
@@ -230,6 +334,128 @@ async fn evolution_adapter_satisfies_contract() {
     match engine.instance_status("missing-line").await {
         Err(EngineError::Status { status, .. }) => assert_eq!(status, 404),
         other => panic!("expected HTTP status error, got {other:?}"),
+    }
+}
+
+/// The requests must be the ones Evolution API 2.3.7 accepts, so this checks
+/// each route with its body against the fields its own schemas require.
+#[tokio::test]
+async fn evolution_adapter_performs_every_action() {
+    let server = MockServer::start().await;
+    let sent = json!({ "key": { "remoteJid": CHAT_ID, "fromMe": true, "id": "sent-1" } });
+    for (verb, route, answer) in [
+        ("POST", "/message/[a-zA-Z]+", sent.clone()),
+        ("POST", "/chat/updateMessage", sent.clone()),
+        ("DELETE", "/chat/deleteMessageForEveryone", sent),
+        (
+            "POST",
+            "/chat/markMessageAsRead",
+            json!({ "read": "success" }),
+        ),
+        (
+            "POST",
+            "/chat/sendPresence",
+            json!({ "presence": "composing" }),
+        ),
+        (
+            "POST",
+            "/chat/whatsappNumbers",
+            json!([
+                { "number": "5511999999999", "exists": true, "jid": CHAT_ID },
+                { "number": "12", "exists": false, "jid": "12@s.whatsapp.net" }
+            ]),
+        ),
+        (
+            "GET",
+            "/group/fetchAllGroups",
+            json!([{ "id": "120363@g.us", "subject": "Team", "size": 3 }]),
+        ),
+    ] {
+        Mock::given(method(verb))
+            .and(path_regex(format!("^{route}/{INSTANCE}$")))
+            .and(header("apikey", "test-api-key"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(answer))
+            .mount(&server)
+            .await;
+    }
+    let engine = EvolutionAdapter::new(server.uri(), "test-api-key").unwrap();
+    assert_actions(&engine).await;
+    assert_groups(&engine).await;
+
+    let theirs = json!({ "remoteJid": CHAT_ID, "fromMe": false, "id": "msg-1" });
+    let own = json!({ "remoteJid": CHAT_ID, "fromMe": true, "id": "sent-1" });
+    let media = |kind: &str, mimetype: &str| {
+        json!({ "number": CHAT_ID, "mediatype": kind, "mimetype": mimetype,
+                "media": "aGVsbG8=", "caption": "a file", "fileName": "file.bin" })
+    };
+    let expected = [
+        (
+            "message/sendText",
+            json!({ "number": CHAT_ID, "text": "hi" }),
+        ),
+        (
+            "message/sendText",
+            json!({ "number": CHAT_ID, "text": "yes",
+                    "quoted": { "key": theirs, "message": { "conversation": "hello" } } }),
+        ),
+        ("message/sendMedia", media("image", "image/png")),
+        ("message/sendMedia", media("video", "video/mp4")),
+        ("message/sendMedia", media("audio", "audio/mpeg")),
+        (
+            "message/sendWhatsAppAudio",
+            json!({ "number": CHAT_ID, "audio": "aGVsbG8=" }),
+        ),
+        ("message/sendMedia", media("document", "application/pdf")),
+        (
+            "message/sendSticker",
+            json!({ "number": CHAT_ID, "sticker": "aGVsbG8=" }),
+        ),
+        (
+            "message/sendLocation",
+            json!({ "number": CHAT_ID, "latitude": 7.4, "longitude": 3.9,
+                    "name": "Ibadan", "address": "" }),
+        ),
+        (
+            "message/sendContact",
+            json!({ "number": CHAT_ID, "contact": [{ "fullName": "Ada",
+                    "wuid": "2348012345678", "phoneNumber": "+2348012345678" }] }),
+        ),
+        (
+            "message/sendPoll",
+            json!({ "number": CHAT_ID, "name": "When?", "selectableCount": 1,
+                    "values": ["Mon", "Tue"] }),
+        ),
+        (
+            "message/sendReaction",
+            json!({ "number": CHAT_ID, "key": theirs, "reaction": "+" }),
+        ),
+        (
+            "chat/updateMessage",
+            json!({ "number": CHAT_ID, "key": own, "text": "fixed" }),
+        ),
+        ("chat/deleteMessageForEveryone", own.clone()),
+        (
+            "chat/markMessageAsRead",
+            json!({ "readMessages": [theirs] }),
+        ),
+        (
+            "chat/sendPresence",
+            json!({ "number": CHAT_ID, "presence": "recording", "delay": 3000 }),
+        ),
+        (
+            "chat/whatsappNumbers",
+            json!({ "numbers": ["5511999999999", "12"] }),
+        ),
+    ];
+    let requests = server.received_requests().await.unwrap();
+    for (route, body) in expected {
+        let found = requests.iter().any(|request| {
+            request.url.path() == format!("/{route}/{INSTANCE}")
+                && request
+                    .body_json::<serde_json::Value>()
+                    .is_ok_and(|got| got == body)
+        });
+        assert!(found, "no request to {route} with {body}");
     }
 }
 

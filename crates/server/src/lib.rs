@@ -1,5 +1,6 @@
 //! HTTP control plane: scoped bearer auth, tenant isolation, WhatsAppEngine routing, MCP, and webhooks.
 
+mod actions;
 mod approvals;
 mod auth;
 pub mod deliveries;
@@ -112,6 +113,7 @@ fn pooled_http_client() -> reqwest::Client {
 
 pub fn app(state: AppState) -> Router {
     let authenticated = routes::api_router()
+        .merge(actions::api_router())
         .merge(outreach_routes::api_router())
         .merge(fleet::api_router())
         .merge(approvals::api_router())

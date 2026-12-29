@@ -24,9 +24,10 @@ pub use auth::{generate_token, hash_token, hash_token_bytes};
 pub use calendar::{CalendarSlot, CalendarSlotStatus, PlanSlotInput};
 pub use engine::{
     select_engine_from_env, Chat, EngineError, EngineKind, EngineSelection, EvolutionAdapter,
-    InboundEvent, InboundSink, InstanceStatus, Message, MockEngine, NativeTransport, PairingCode,
-    PairingQr, SendTextRequest, SentMessage, SimulatedTransport, SinkError, WhatsAppEngine,
-    WhatsappRustEngine,
+    Group, InboundEvent, InboundSink, InstanceStatus, Media, MediaKind, Message, MessageKey,
+    MockEngine, NativeTransport, NumberCheck, Outgoing, PairingCode, PairingQr, Performed,
+    Presence, SendTextRequest, SentMessage, SimulatedTransport, SinkError, WhatsAppEngine,
+    WhatsappRustEngine, MAX_MEDIA_BYTES,
 };
 pub use error::{CoreError, Result};
 pub use ids::{

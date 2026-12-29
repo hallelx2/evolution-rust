@@ -289,6 +289,7 @@ async fn send_text(
         return Err(ApiError::forbidden());
     }
     let instance = resolve_instance(&state, &auth, &instance_id).await?;
+    crate::actions::require_sendable(&state, &instance, &body.to).await?;
     let sent = state
         .engine
         .send_text(
@@ -548,7 +549,7 @@ async fn bootstrap(
     ))
 }
 
-async fn resolve_instance(
+pub(crate) async fn resolve_instance(
     state: &AppState,
     auth: &AuthContext,
     instance_id: &str,

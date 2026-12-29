@@ -85,6 +85,8 @@ pub enum EngineError {
     Status { status: u16, body: String },
     #[error("engine response could not be parsed: {0}")]
     Parse(String),
+    #[error("{0}")]
+    Invalid(String),
     #[error("this engine does not support {0}")]
     Unsupported(&'static str),
     #[error("instance `{0}` is not registered on the mock engine")]

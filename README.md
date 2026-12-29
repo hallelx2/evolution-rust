@@ -184,7 +184,7 @@ secret or the full hash.
 
 InstanceAgent tokens can read their instance and stage outbound drafts
 (`POST /api/instances/{id}/stage-send`, MCP `stage_send`). Live REST send
-(`POST /api/instances/{id}/messages`), fleet pause/resume, breaker reset,
+(`POST /api/instances/{id}/messages` and `/actions`), fleet pause/resume, breaker reset,
 kill-switch, token issue/list/revoke, webhook rotation, and approval
 decisions require Overseer or TenantAdmin (`AuthScope::can_administer`).
 
@@ -269,18 +269,23 @@ Registered tools (`tools/list` order):
 | Tool | Purpose |
 |---|---|
 | `add_recipients` | Add recipient phone numbers or JIDs to a draft campaign |
+| `check_numbers` | Which phone numbers are on WhatsApp. Administrators only |
 | `create_campaign` | Create a draft outreach campaign on an owned instance |
 | `draft_calendar_item` | Draft the outbound body for a planned calendar slot |
 | `draft_sequence` | Replace the draft message sequence for a draft campaign |
 | `get_calendar` | List content-calendar slots in the caller's scope |
 | `get_thread_context` | Recent messages and contact notes for a thread (`limit` default 50, clamp 1–200) |
 | `instance_health` | Connection health for an owned instance |
+| `list_groups` | Groups an owned instance is in |
 | `list_instances` | Instances visible to the authenticated scope |
 | `list_threads` | Inbox threads for an owned instance |
+| `mark_read` | Mark messages read. Administrators only |
 | `pause_campaign` | Pause a sending campaign |
 | `plan_calendar_slots` | Plan one or more calendar slots |
 | `reschedule_slot` | Move a slot that has not been queued or sent |
 | `search_messages` | Case-insensitive substring search on an owned instance |
+| `send_message` | Any chat action, at once. Administrators only, and only with auto-send enabled. Requests are limited to 2 MB, so send larger files over REST |
+| `set_presence` | Typing or recording indicator. Administrators only |
 | `stage_send` | Stage outbound text as a draft unless auto-send is enabled |
 | `submit_campaign_for_approval` | Submit a draft campaign after recipients and a sequence exist |
 | `upsert_contact_notes` | Create or replace operator notes for a contact |
@@ -670,6 +675,11 @@ Error bodies are `{ "error": "<code>", "message": "<text>" }` with codes
 | `GET` | `/api/instances/{instance_id}/chats` | Engine chat list |
 | `GET` | `/api/instances/{instance_id}/messages?chat_id=` | Engine messages |
 | `POST` | `/api/instances/{instance_id}/messages` | Live text send (`to`, `text`); InstanceAgent forbidden |
+| `POST` | `/api/instances/{instance_id}/actions` | Send or change anything else (`to`, `action`), see below. Administrators only |
+| `POST` | `/api/instances/{instance_id}/read` | Mark up to 100 messages read (`chat_id`, `messages`). Administrators only |
+| `POST` | `/api/instances/{instance_id}/presence` | `presence`: `typing`, `recording` or `paused`. Administrators only |
+| `POST` | `/api/instances/{instance_id}/numbers` | Which of up to 50 `numbers` are on WhatsApp. Administrators only |
+| `GET` | `/api/instances/{instance_id}/groups` | Groups the number is in |
 | `GET` | `/api/fleet/status` | Map of instance id → engine status |
 | `GET` | `/api/fleet/overview` | Fleet health, warm-up, breakers, approval counts |
 | `POST` | `/api/fleet/kill-switch` | `{ "paused": bool, "instance_id"?: uuid }` |
@@ -678,6 +688,36 @@ Error bodies are `{ "error": "<code>", "message": "<text>" }` with codes
 | `POST` | `/api/instances/{instance_id}/breaker/reset` | Close breaker and unpause |
 | `GET` | `/api/instances/{instance_id}/heartbeat` | 24 hourly send buckets |
 | `GET` `POST` `PATCH` | `/api/instances/{instance_id}/rate-limits` | Read / configure / patch caps, quiet hours, timezone |
+
+#### Chat actions
+
+`action.type` picks what happens. All of them work on every engine:
+
+| `type` | Fields |
+|---|---|
+| `text` | `text` |
+| `reply` | `text`, `to` (the message answered), `quoted_text` |
+| `media` | `kind` (`image`, `video`, `audio`, `voice`, `document`, `sticker`), `mimetype`, `data` (base64, up to 16 MB), `caption`, `file_name` |
+| `location` | `latitude`, `longitude`, `name`, `address` |
+| `contact` | `name`, `phone` |
+| `poll` | `question`, `options` (2 to 12), `choices` |
+| `reaction` | `message`, `emoji` (empty removes it) |
+| `edit` | `message_id`, `text` |
+| `delete` | `message`; deletes for everyone |
+
+A message is named by `{ "id", "from_me", "participant" }`; `participant` is
+its author, needed in groups.
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/api/instances/$INSTANCE/actions \
+  -H "Authorization: Bearer evr_YOUR_TOKEN" -H "Content-Type: application/json" \
+  -d '{"to":"+234 801 234 5678","action":{"type":"poll","question":"When?","options":["Mon","Tue"]}}'
+```
+
+A paused number, a tripped breaker or an opted-out contact refuses every
+direct send with `409`, over REST and MCP. Deleting a message still works.
+An opt-out holds however the number is written (`+234 801…`, `234801…`,
+`234801…@s.whatsapp.net`).
 
 ### Inbox and approvals
 
@@ -798,11 +838,10 @@ an `id` they have already handled.
 These items are follow-on work. They are not implemented as finished
 product surfaces on `main`.
 
-- **Live WhatsApp soak test and media for native `whatsapp-rust`.** The
-  native engine pairs by QR or phone number, stores incoming messages before
-  it acknowledges them to WhatsApp, and sends text. Image, audio and document
-  send/receive are not on the `WhatsAppEngine` trait yet, and no long run
-  against a real number has been recorded (#32).
+- **Native `whatsapp-rust` on a real number.** The native engine pairs by QR
+  or phone number, stores incoming messages before it acknowledges them, and
+  sends every chat action. No long run against a real number has been
+  recorded (#32), and incoming files are not kept yet (#35).
 - **Incoming-message automations and a plugin layer** on top of the
   tenant-scoped HMAC webhook router. Today, accepted `messages.upsert`
   events are stored, shown in the inbox, and fanned out to tenant
@@ -830,12 +869,14 @@ at startup.
 ## Engine adapters
 
 `WhatsAppEngine` methods: `instance_status`, `list_chats`, `get_messages`,
-`send_text`, `pairing_qr` and `pairing_code`.
+`send_text`, `perform` (every chat action), `mark_read`, `set_presence`,
+`check_numbers`, `list_groups`, `pairing_qr` and `pairing_code`. One suite,
+`crates/core/tests/engine_conformance.rs`, runs against all three engines.
 
 | Engine | Selection | Behavior |
 |---|---|---|
 | `MockEngine` | `WHATSAPP_ENGINE=mock` (default) | In-memory instances, chats, and messages |
-| `EvolutionAdapter` | `WHATSAPP_ENGINE=evolution` | Evolution API v2.3.7 REST: connection state, find chats, find messages, send text, connect/QR |
+| `EvolutionAdapter` | `WHATSAPP_ENGINE=evolution` | Evolution API v2.3.7 REST: connection state, find chats, find messages, every chat action, connect/QR |
 | `WhatsappRustEngine` | `WHATSAPP_ENGINE=whatsapp-rust` | Simulated transport by default; live crate with the Cargo feature and `WHATSAPP_RUST_LIVE` |
 
 Callers pass the engine-native instance name only after the control plane

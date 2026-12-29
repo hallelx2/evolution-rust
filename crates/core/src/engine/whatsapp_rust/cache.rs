@@ -52,6 +52,21 @@ impl ChatCache {
         }
     }
 
+    pub(crate) fn edit(&mut self, chat_id: &str, message_id: &str, text: &str) {
+        let messages = self.chats.get_mut(chat_id).map(|(_, messages)| messages);
+        for message in messages.into_iter().flatten() {
+            if message.id == message_id {
+                message.text = Some(text.to_string());
+            }
+        }
+    }
+
+    pub(crate) fn remove(&mut self, chat_id: &str, message_id: &str) {
+        if let Some((_, messages)) = self.chats.get_mut(chat_id) {
+            messages.retain(|message| message.id != message_id);
+        }
+    }
+
     /// WhatsApp repeats a message whose acknowledgement was lost.
     fn knows(&self, chat_id: &str, message_id: &str) -> bool {
         self.chats

@@ -7,17 +7,26 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::sync::{watch, Mutex};
 use tokio::time::Instant;
+use whatsapp_rust::download::MediaType;
+use whatsapp_rust::media::{
+    audio_message, document_message, image_message, video_message, AudioOptions, DocumentOptions,
+    ImageOptions, VideoOptions,
+};
 use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::prelude::*;
-use whatsapp_rust::proto_helpers::MessageExt;
+use whatsapp_rust::proto_helpers::{build_quote_context, MessageExt};
+use whatsapp_rust::protobuf::MessageField;
+use whatsapp_rust::waproto::whatsapp as wa;
+use whatsapp_rust::UploadOptions;
 use whatsapp_rust::{HookResult, InboundDurabilityHook};
 
 use super::super::{
-    Chat, EngineError, InboundEvent, InboundSink, InstanceStatus, Message, PairingCode, PairingQr,
+    Chat, EngineError, Group, InboundEvent, InboundSink, InstanceStatus, Media, MediaKind, Message,
+    MessageKey, NumberCheck, Outgoing, PairingCode, PairingQr, Performed, Presence,
     SendTextRequest, SentMessage,
 };
 use super::cache::ChatCache;
-use super::{normalize_chat_id, NativeTransport};
+use super::{outgoing, NativeTransport};
 
 /// How long a pairing request waits for WhatsApp to issue a QR code.
 const QR_WAIT: Duration = Duration::from_secs(15);
@@ -161,6 +170,16 @@ impl LiveTransport {
             .await
     }
 
+    async fn paired_client(&self, instance_name: &str) -> Result<Arc<Client>, EngineError> {
+        let client = self.client(instance_name).await?;
+        if client.is_logged_in() {
+            return Ok(client);
+        }
+        Err(EngineError::Http(
+            "native session is not logged in; pair the instance before sending".into(),
+        ))
+    }
+
     async fn cache(&self, instance_name: &str) -> Result<Arc<Mutex<ChatCache>>, EngineError> {
         self.with_session(instance_name, |session| Arc::clone(&session.cache))
             .await
@@ -183,6 +202,154 @@ impl LiveTransport {
             .await
             .map_err(|err| EngineError::Http(format!("native session reset failed: {err}")))
     }
+}
+
+fn refused(err: impl std::fmt::Display) -> EngineError {
+    EngineError::Http(err.to_string())
+}
+
+fn parse_jid(raw: &str) -> Result<Jid, EngineError> {
+    raw.parse()
+        .map_err(|_| EngineError::Invalid(format!("`{raw}` is not a WhatsApp id")))
+}
+
+/// Hand an action to WhatsApp and return the id it was sent under.
+async fn deliver(client: &Client, chat: &Jid, action: &Outgoing) -> Result<String, EngineError> {
+    let mut message = wa::Message::default();
+    match action {
+        Outgoing::Text { text } => message = wa::Message::text(text.clone()),
+        Outgoing::Reply {
+            text,
+            to,
+            quoted_text,
+        } => {
+            let author = match &to.participant {
+                Some(participant) => participant.clone(),
+                None if to.from_me => client.pn().map(|jid| jid.to_string()).unwrap_or_default(),
+                None => chat.to_string(),
+            };
+            let quoted = wa::Message::text(quoted_text.clone().unwrap_or_default());
+            let mut reply = wa::message::ExtendedTextMessage::default();
+            reply.text = Some(text.clone());
+            reply.context_info =
+                MessageField::some(build_quote_context(to.id.clone(), author, &quoted));
+            message.extended_text_message = MessageField::some(reply);
+        }
+        Outgoing::Media(media) => message = upload(client, media).await?,
+        Outgoing::Location {
+            latitude,
+            longitude,
+            name,
+            address,
+        } => {
+            let mut location = wa::message::LocationMessage::default();
+            location.degrees_latitude = Some(*latitude);
+            location.degrees_longitude = Some(*longitude);
+            location.name = name.clone();
+            location.address = address.clone();
+            message.location_message = MessageField::some(location);
+        }
+        Outgoing::Contact { name, phone } => {
+            let mut contact = wa::message::ContactMessage::default();
+            contact.display_name = Some(name.clone());
+            contact.vcard = Some(outgoing::vcard(name, phone));
+            message.contact_message = MessageField::some(contact);
+        }
+        Outgoing::Poll {
+            question,
+            options,
+            choices,
+        } => {
+            let polls = client.polls();
+            let poll = polls.create(chat, question, options, *choices).await;
+            return Ok(poll.map_err(refused)?.send_result().message_id.to_string());
+        }
+        Outgoing::Reaction { message, emoji } => {
+            let author = message.participant.as_deref().map(parse_jid).transpose()?;
+            let target = target(chat, message, author.as_ref())?;
+            let sent = client.send_reaction(&target, emoji).await;
+            return Ok(sent.map_err(refused)?.message_id.to_string());
+        }
+        Outgoing::Edit { message_id, text } => {
+            let text = wa::Message::text(text.clone());
+            let options = EditOptions::default();
+            let sent = client.edit_message_raw(chat, message_id.as_str(), text, options);
+            return Ok(sent.await.map_err(refused)?.message_id.to_string());
+        }
+        Outgoing::Delete { message } => {
+            let author = message.participant.as_deref().map(parse_jid).transpose()?;
+            let target = target(chat, message, author.as_ref())?;
+            let sent = client.revoke_message(&target).await;
+            return Ok(sent.map_err(refused)?.message_id.to_string());
+        }
+    }
+    let sent = client.send_message(chat, message).await;
+    Ok(sent.map_err(refused)?.message_id.to_string())
+}
+
+fn target<'a>(
+    chat: &'a Jid,
+    key: &MessageKey,
+    author: Option<&'a Jid>,
+) -> Result<MessageRef<'a>, EngineError> {
+    let invalid = |err: MessageRefError| EngineError::Invalid(err.to_string());
+    let id = MessageId::try_from(key.id.clone()).map_err(invalid)?;
+    MessageRef::new(chat, id, author, key.from_me).map_err(invalid)
+}
+
+async fn upload(client: &Client, media: &Media) -> Result<wa::Message, EngineError> {
+    let kind = match media.kind {
+        MediaKind::Image => MediaType::Image,
+        MediaKind::Video => MediaType::Video,
+        MediaKind::Audio | MediaKind::Voice => MediaType::Audio,
+        MediaKind::Document => MediaType::Document,
+        MediaKind::Sticker => MediaType::Sticker,
+    };
+    let file = client.upload(media.bytes()?, kind, UploadOptions::default());
+    let file = file.await.map_err(refused)?;
+    let mimetype = Some(media.mimetype.clone());
+    let caption = media.caption.clone();
+    Ok(match media.kind {
+        MediaKind::Image => {
+            let mut options = ImageOptions::default();
+            options.mimetype = mimetype;
+            options.caption = caption;
+            image_message(file, options)
+        }
+        MediaKind::Video => {
+            let mut options = VideoOptions::default();
+            options.mimetype = mimetype;
+            options.caption = caption;
+            video_message(file, options)
+        }
+        MediaKind::Audio | MediaKind::Voice => {
+            let mut options = AudioOptions::default();
+            options.mimetype = mimetype;
+            options.ptt = Some(media.kind == MediaKind::Voice);
+            audio_message(file, options)
+        }
+        MediaKind::Document => {
+            let mut options = DocumentOptions::default();
+            options.mimetype = mimetype;
+            options.caption = caption;
+            options.file_name = media.file_name.clone();
+            document_message(file, options)
+        }
+        MediaKind::Sticker => {
+            let mut sticker = wa::message::StickerMessage::default();
+            sticker.url = Some(file.url);
+            sticker.direct_path = Some(file.direct_path);
+            sticker.media_key = Some(file.media_key.to_vec());
+            sticker.file_sha256 = Some(file.file_sha256.to_vec());
+            sticker.file_enc_sha256 = Some(file.file_enc_sha256.to_vec());
+            sticker.file_length = Some(file.file_length);
+            sticker.media_key_timestamp = Some(file.media_key_timestamp);
+            sticker.mimetype = mimetype;
+            let mut message = wa::Message::default();
+            message.sticker_message = MessageField::some(sticker);
+            message
+        }
+    })
 }
 
 async fn stop(session: LiveSession) {
@@ -239,38 +406,117 @@ impl NativeTransport for LiveTransport {
         instance_name: &str,
         request: SendTextRequest,
     ) -> Result<SentMessage, EngineError> {
-        if request.to.trim().is_empty() || request.text.trim().is_empty() {
-            return Err(EngineError::Http(
-                "native send_text requires non-empty to and text".into(),
-            ));
-        }
-        let client = self.client(instance_name).await?;
-        if !client.is_logged_in() {
-            return Err(EngineError::Http(
-                "native session is not logged in; pair the instance before sending".into(),
-            ));
-        }
-        let chat_id = normalize_chat_id(&request.to);
-        let jid: Jid = chat_id
-            .parse()
-            .map_err(|err| EngineError::Http(format!("invalid chat jid `{chat_id}`: {err}")))?;
-        let sent = client
-            .send_text(&jid, request.text.clone())
-            .await
-            .map_err(|err| EngineError::Http(err.to_string()))?;
-        let id = sent.message_id.to_string();
-        self.cache(instance_name).await?.lock().await.push(Message {
-            id: id.clone(),
-            chat_id: chat_id.clone(),
-            from_me: true,
-            text: Some(request.text.clone()),
-            timestamp: Some(chrono::Utc::now().timestamp()),
-        });
+        let action = Outgoing::Text { text: request.text };
+        let sent = self.perform(instance_name, &request.to, &action).await?;
         Ok(SentMessage {
-            id,
-            chat_id,
-            text: request.text,
+            id: sent.id,
+            chat_id: sent.chat_id,
+            text: action.preview().unwrap_or_default(),
         })
+    }
+
+    async fn perform(
+        &self,
+        instance_name: &str,
+        to: &str,
+        action: &Outgoing,
+    ) -> Result<Performed, EngineError> {
+        action.validate()?;
+        let client = self.paired_client(instance_name).await?;
+        let chat_id = outgoing::recipient(to)?;
+        let id = deliver(&client, &parse_jid(&chat_id)?, action).await?;
+        let cache = self.cache(instance_name).await?;
+        let mut cache = cache.lock().await;
+        match action {
+            Outgoing::Edit { message_id, text } => cache.edit(&chat_id, message_id, text),
+            Outgoing::Delete { message } => cache.remove(&chat_id, &message.id),
+            Outgoing::Reaction { .. } => {}
+            _ => cache.push(Message {
+                id: id.clone(),
+                chat_id: chat_id.clone(),
+                from_me: true,
+                text: action.preview(),
+                timestamp: Some(chrono::Utc::now().timestamp()),
+            }),
+        }
+        Ok(Performed { id, chat_id })
+    }
+
+    async fn mark_read(
+        &self,
+        instance_name: &str,
+        to: &str,
+        messages: &[MessageKey],
+    ) -> Result<(), EngineError> {
+        let client = self.paired_client(instance_name).await?;
+        let chat = parse_jid(&outgoing::chat_id(to))?;
+        // One receipt covers one author.
+        let mut by_author: HashMap<Option<&str>, Vec<&str>> = HashMap::new();
+        for key in messages.iter().filter(|key| !key.from_me) {
+            let author = key.participant.as_deref();
+            by_author.entry(author).or_default().push(&key.id);
+        }
+        for (author, ids) in by_author {
+            let author = author.map(parse_jid).transpose()?;
+            let receipt = client.mark_as_read(&chat, author.as_ref(), &ids);
+            receipt.await.map_err(refused)?;
+        }
+        Ok(())
+    }
+
+    async fn set_presence(
+        &self,
+        instance_name: &str,
+        to: &str,
+        presence: Presence,
+    ) -> Result<(), EngineError> {
+        let client = self.paired_client(instance_name).await?;
+        let chat = parse_jid(&outgoing::chat_id(to))?;
+        let chatstate = client.chatstate();
+        match presence {
+            Presence::Typing => chatstate.send_composing(&chat).await,
+            Presence::Recording => chatstate.send_recording(&chat).await,
+            Presence::Paused => chatstate.send_paused(&chat).await,
+        }
+        .map_err(refused)
+    }
+
+    async fn check_numbers(
+        &self,
+        instance_name: &str,
+        numbers: &[String],
+    ) -> Result<Vec<NumberCheck>, EngineError> {
+        let client = self.paired_client(instance_name).await?;
+        let digits: Vec<String> = numbers.iter().map(|raw| outgoing::digits(raw)).collect();
+        let jids: Vec<Jid> = digits.iter().map(Jid::pn).collect();
+        let found = client.contacts().is_on_whatsapp(&jids).await;
+        let found = found.map_err(refused)?;
+        let check = |(number, digits): (&String, &String)| {
+            let exists = found.iter().any(|row| {
+                row.is_registered
+                    && [Some(&row.jid), row.pn_jid.as_ref()]
+                        .into_iter()
+                        .flatten()
+                        .any(|jid| jid.user == digits.as_str())
+            });
+            NumberCheck {
+                number: number.clone(),
+                exists,
+                chat_id: exists.then(|| outgoing::chat_id(digits)),
+            }
+        };
+        Ok(numbers.iter().zip(&digits).map(check).collect())
+    }
+
+    async fn list_groups(&self, instance_name: &str) -> Result<Vec<Group>, EngineError> {
+        let client = self.paired_client(instance_name).await?;
+        let groups = client.groups().list_participating().await;
+        let groups = groups.map_err(refused)?.into_iter().map(|group| Group {
+            id: group.id.to_string(),
+            subject: group.subject,
+            size: group.participant_count,
+        });
+        Ok(groups.collect())
     }
 
     async fn pairing_qr(&self, instance_name: &str) -> Result<PairingQr, EngineError> {
