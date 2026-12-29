@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useMemo,
   useState,
@@ -8,6 +9,7 @@ import {
 import {
   api,
   getToken,
+  PAGE_SIZE,
   setToken,
   type Approval,
   type ApprovalDetail,
@@ -686,7 +688,8 @@ function PairingDialog({
 
 function InboxView({ tenantScope }: { tenantScope: string }) {
   const [instances, setInstances] = useState<Instance[]>([]);
-  const [inbound, setInbound] = useState<InboundMessage[]>([]);
+  const [stored, setStored] = useState<InboundMessage[]>([]);
+  const [hasEarlier, setHasEarlier] = useState(false);
   const [instanceId, setInstanceId] = useState("");
   const [chats, setChats] = useState<Chat[]>([]);
   const [chatId, setChatId] = useState("");
@@ -697,14 +700,16 @@ function InboxView({ tenantScope }: { tenantScope: string }) {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    Promise.all([api.instances(), api.inbound(tenantScope || undefined)])
-      .then(([instanceRows, inboundRows]) => {
+    api
+      .instances()
+      .then((instanceRows) => {
         const visible = instanceRows.filter(
           (instance) => !tenantScope || instance.tenant_id === tenantScope,
         );
         setInstances(visible);
-        setInbound(inboundRows);
-        setInstanceId((current) => current || visible[0]?.id || "");
+        setInstanceId((current) =>
+          visible.some((instance) => instance.id === current) ? current : (visible[0]?.id ?? ""),
+        );
       })
       .catch((err: unknown) =>
         setError(err instanceof Error ? err.message : "Failed to load inbox"),
@@ -714,55 +719,103 @@ function InboxView({ tenantScope }: { tenantScope: string }) {
 
   useEffect(() => {
     if (!instanceId) return;
-    api
-      .chats(instanceId)
-      .then((rows) => {
-        const extra = inbound
-          .filter((item) => item.instance_id === instanceId)
-          .map((item) => ({
+    let current = true;
+    // The engine knows its own chats. Stored messages add the ones it has
+    // forgotten since a restart.
+    Promise.all([api.chats(instanceId), api.inbound({ instance_id: instanceId, limit: "500" })])
+      .then(([rows, recent]) => {
+        if (!current) return;
+        const merged = new Map(rows.map((chat) => [chat.remote_jid, chat]));
+        for (const item of recent) {
+          if (merged.has(item.chat_id)) continue;
+          merged.set(item.chat_id, {
             remote_jid: item.chat_id,
             name: item.push_name,
             unread_count: null,
-          }));
-        const merged = [...rows];
-        for (const chat of extra) {
-          if (!merged.some((item) => item.remote_jid === chat.remote_jid)) merged.push(chat);
+          });
         }
-        setChats(merged);
-        setChatId((current) => current || merged[0]?.remote_jid || "");
+        const list = [...merged.values()];
+        setChats(list);
+        setChatId((id) => (merged.has(id) ? id : (list[0]?.remote_jid ?? "")));
       })
-      .catch((err: unknown) =>
-        setError(err instanceof Error ? err.message : "Failed to load chats"),
-      );
-  }, [inbound, instanceId]);
+      .catch((err: unknown) => {
+        if (current) setError(err instanceof Error ? err.message : "Failed to load chats");
+      });
+    return () => {
+      current = false;
+    };
+  }, [instanceId]);
 
   useEffect(() => {
     if (!instanceId || !chatId) return;
-    api.messages(instanceId, chatId).then(setMessages).catch(() => setMessages([]));
+    let current = true;
+    setMessages([]);
+    setStored([]);
+    setHasEarlier(false);
+    api
+      .messages(instanceId, chatId)
+      .then((rows) => current && setMessages(rows))
+      .catch(() => undefined);
+    api
+      .inbound({ instance_id: instanceId, chat_id: chatId })
+      .then((rows) => {
+        if (!current) return;
+        setStored(rows);
+        setHasEarlier(rows.length === PAGE_SIZE);
+      })
+      .catch((err: unknown) => {
+        if (current) setError(err instanceof Error ? err.message : "Failed to load messages");
+      });
     api
       .recipientState(instanceId, chatId)
       .then((state) => {
+        if (!current) return;
         if (state.opted_out) setLock("Contact opted out. Replies are locked.");
         else if (state.in_cooldown) setLock("Contact is in cooldown. Replies are locked.");
         else setLock(null);
       })
-      .catch(() => setLock(null));
+      .catch(() => current && setLock(null));
+    return () => {
+      current = false;
+    };
   }, [chatId, instanceId]);
 
+  async function loadEarlier() {
+    const oldest = stored.at(-1);
+    if (!oldest) return;
+    try {
+      const rows = await api.inbound({
+        instance_id: instanceId,
+        chat_id: chatId,
+        before: oldest.id,
+      });
+      // Ignore the answer if another thread was opened meanwhile.
+      setStored((now) => (now.at(-1)?.id === oldest.id ? [...now, ...rows] : now));
+      setHasEarlier(rows.length === PAGE_SIZE);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load messages");
+    }
+  }
+
+  // The engine and the store can both hold a message; show it once, in order.
   const thread = [
-    ...messages.map((message) => ({
-      id: message.id,
-      fromMe: message.from_me,
-      text: message.text ?? "",
-    })),
-    ...inbound
-      .filter((item) => item.instance_id === instanceId && item.chat_id === chatId)
-      .map((item) => ({
-        id: item.provider_message_id,
-        fromMe: item.from_me,
-        text: item.text ?? "",
-      })),
-  ];
+    ...new Map(
+      [
+        ...stored.map((item) => ({
+          id: item.provider_message_id,
+          fromMe: item.from_me,
+          text: item.text ?? "",
+          at: item.message_timestamp ?? Date.parse(item.created_at) / 1000,
+        })),
+        ...messages.map((message) => ({
+          id: message.id,
+          fromMe: message.from_me,
+          text: message.text ?? "",
+          at: message.timestamp ?? 0,
+        })),
+      ].map((item) => [item.id, item]),
+    ).values(),
+  ].sort((a, b) => a.at - b.at);
 
   async function send(event: FormEvent) {
     event.preventDefault();
@@ -792,8 +845,8 @@ function InboxView({ tenantScope }: { tenantScope: string }) {
           </option>
         ))}
       </select>
-      <div className="card grid min-h-[520px] overflow-hidden lg:grid-cols-[240px_1fr_220px]">
-        <div className="border-r border-[var(--line)]">
+      <div className="card grid h-[max(520px,calc(100vh-230px))] grid-rows-[160px_1fr] overflow-hidden lg:grid-cols-[240px_1fr_220px] lg:grid-rows-1">
+        <div className="min-h-0 overflow-y-auto border-r border-[var(--line)]">
           {chats.length === 0 ? (
             <p className="p-3 text-sm text-[var(--text-3)]">No threads on this number.</p>
           ) : (
@@ -811,23 +864,28 @@ function InboxView({ tenantScope }: { tenantScope: string }) {
             ))
           )}
         </div>
-        <div className="flex flex-col">
+        <div className="flex min-h-0 min-w-0 flex-col">
           <div className="border-b border-[var(--line)] px-3 py-2 text-sm">
             {chatId || "Select a thread"}
           </div>
-          <div className="flex-1 space-y-2 overflow-y-auto p-3">
-            {thread.map((item) => (
-              <div
-                key={item.id}
-                className={`max-w-[80%] rounded-[10px] px-3 py-2 text-sm ${
-                  item.fromMe
-                    ? "ml-auto bg-[#065f46] text-white"
-                    : "bg-[var(--elevated)]"
-                }`}
-              >
-                {item.text || "(no text)"}
-              </div>
-            ))}
+          {/* Reversed, so it opens at the newest message and stays put when
+              earlier ones are added above. */}
+          <div className="flex min-h-0 flex-1 flex-col-reverse overflow-y-auto">
+            <div className="mb-auto w-full space-y-2 p-3">
+              {hasEarlier ? <Tiny onClick={() => void loadEarlier()}>Show earlier</Tiny> : null}
+              {thread.map((item) => (
+                <div
+                  key={item.id}
+                  className={`max-w-[80%] rounded-[10px] px-3 py-2 text-sm ${
+                    item.fromMe
+                      ? "ml-auto bg-[#065f46] text-white"
+                      : "bg-[var(--elevated)]"
+                  }`}
+                >
+                  {item.text || "(no text)"}
+                </div>
+              ))}
+            </div>
           </div>
           {lock ? (
             <p className="border-t border-[var(--line)] px-3 py-2 text-sm text-[var(--amber)]">
@@ -839,7 +897,7 @@ function InboxView({ tenantScope }: { tenantScope: string }) {
               value={draft}
               disabled={!!lock || !chatId}
               onChange={(event) => setDraft(event.target.value)}
-              className="input flex-1 border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-sm"
+              className="input min-w-0 flex-1 border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-sm"
               placeholder="Stage a reply"
             />
             <button
@@ -1318,7 +1376,7 @@ function SafetyView({ tenantScope }: { tenantScope: string }) {
       next.instances.map(async (row) => [row.instance.id, await api.rateLimits(row.instance.id)] as const),
     );
     setLimits(Object.fromEntries(entries));
-    const logs = await api.auditLogs();
+    const logs = await api.auditLogs("?limit=500");
     setAlerts(
       logs.filter((log) =>
         /breaker|pause|kill_switch|quiet|opt.?out|circuit/i.test(log.action),
@@ -1599,20 +1657,48 @@ function AuditView({
   const [search, setSearch] = useState("");
   const [selected, setSelected] = useState<AuditLog | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [hasEarlier, setHasEarlier] = useState(false);
+
+  const load = useCallback(
+    (before?: string) => {
+      const params = new URLSearchParams();
+      if (tenantScope) params.set("tenant_id", tenantScope);
+      if (outcome) params.set("outcome", outcome);
+      if (action) params.set("action", action);
+      if (before) params.set("before", before);
+      return api.auditLogs(`?${params}`);
+    },
+    [action, outcome, tenantScope],
+  );
 
   useEffect(() => {
-    const params = new URLSearchParams();
-    if (tenantScope) params.set("tenant_id", tenantScope);
-    if (outcome) params.set("outcome", outcome);
-    if (action) params.set("action", action);
-    const query = params.toString() ? `?${params}` : "";
-    api
-      .auditLogs(query)
-      .then(setLogs)
-      .catch((err: unknown) =>
-        setError(err instanceof Error ? err.message : "Failed to load audit logs"),
-      );
-  }, [action, outcome, tenantScope]);
+    let current = true;
+    load()
+      .then((rows) => {
+        if (!current) return;
+        setLogs(rows);
+        setHasEarlier(rows.length === PAGE_SIZE);
+      })
+      .catch((err: unknown) => {
+        if (current) setError(err instanceof Error ? err.message : "Failed to load audit logs");
+      });
+    return () => {
+      current = false;
+    };
+  }, [load]);
+
+  async function loadEarlier() {
+    const oldest = logs.at(-1);
+    if (!oldest) return;
+    try {
+      const rows = await load(oldest.id);
+      // Ignore the answer if the filters changed meanwhile.
+      setLogs((now) => (now.at(-1)?.id === oldest.id ? [...now, ...rows] : now));
+      setHasEarlier(rows.length === PAGE_SIZE);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load audit logs");
+    }
+  }
 
   const filtered = logs.filter((log) =>
     search ? JSON.stringify(log).toLowerCase().includes(search.toLowerCase()) : true,
@@ -1687,6 +1773,7 @@ function AuditView({
           </table>
         </div>
       )}
+      {hasEarlier ? <Tiny onClick={() => void loadEarlier()}>Show earlier</Tiny> : null}
       {selected ? (
         <Drawer title={selected.action} onClose={() => setSelected(null)}>
           <pre className="mono overflow-x-auto text-xs">{JSON.stringify(selected, null, 2)}</pre>

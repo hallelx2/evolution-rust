@@ -863,7 +863,7 @@ impl Store {
             builder.push(" AND instance_id = ");
             builder.push_bind(instance_id.to_string());
         }
-        builder.push(" ORDER BY created_at DESC");
+        filter.page.push(&mut builder, "audit_logs");
         let rows = builder.build().fetch_all(self.reader()).await?;
         rows.iter().map(audit_from_row).collect()
     }
