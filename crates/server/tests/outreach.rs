@@ -86,7 +86,7 @@ async fn relax_limits(h: &Harness, instance: &WhatsAppInstance) {
         .configure_instance_rate_limit(
             instance.id,
             &RateLimitDefaults {
-                daily_cap: 200,
+                daily_cap: Some(200),
                 min_recipient_cooldown_secs: 0,
                 max_unreplied_outbound: 50,
                 quiet_hours_start: None,
@@ -413,7 +413,7 @@ async fn daily_cap_and_warmup_limit_sends() {
         .configure_instance_rate_limit(
             h.instance.id,
             &RateLimitDefaults {
-                daily_cap: 200,
+                daily_cap: Some(200),
                 min_recipient_cooldown_secs: 0,
                 max_unreplied_outbound: 50,
                 quiet_hours_start: None,
@@ -440,7 +440,7 @@ async fn daily_cap_and_warmup_limit_sends() {
         .configure_instance_rate_limit(
             h.instance.id,
             &RateLimitDefaults {
-                daily_cap: 2,
+                daily_cap: Some(2),
                 min_recipient_cooldown_secs: 0,
                 max_unreplied_outbound: 50,
                 quiet_hours_start: None,
@@ -457,6 +457,16 @@ async fn daily_cap_and_warmup_limit_sends() {
         .await
         .unwrap();
     assert_eq!(tick.sent, 2);
+
+    // A number whose owner set neither is not held back.
+    let h = harness_memory().await;
+    let recipients: Vec<String> = (0..20).map(|n| format!("66{n:02}")).collect();
+    let refs: Vec<&str> = recipients.iter().map(String::as_str).collect();
+    launch_campaign(&h, &h.instance.id.to_string(), &refs, "no limit").await;
+    let tick = process_due_jobs(&h.state, &WorkerConfig::for_tests())
+        .await
+        .unwrap();
+    assert_eq!(tick.sent, 20);
 }
 
 #[tokio::test]
@@ -536,7 +546,7 @@ async fn opted_out_and_cooldown_recipients_are_not_sent() {
         .configure_instance_rate_limit(
             h.instance.id,
             &RateLimitDefaults {
-                daily_cap: 200,
+                daily_cap: Some(200),
                 min_recipient_cooldown_secs: 3600,
                 max_unreplied_outbound: 50,
                 quiet_hours_start: None,
@@ -571,7 +581,7 @@ async fn one_way_ratio_pauses_only_the_offending_instance() {
         .configure_instance_rate_limit(
             h.instance.id,
             &RateLimitDefaults {
-                daily_cap: 200,
+                daily_cap: Some(200),
                 min_recipient_cooldown_secs: 0,
                 max_unreplied_outbound: 2,
                 quiet_hours_start: None,
@@ -930,7 +940,7 @@ async fn waiting_jobs_do_not_starve_other_numbers_or_recipients() {
         .configure_instance_rate_limit(
             h.instance.id,
             &RateLimitDefaults {
-                daily_cap: 200,
+                daily_cap: Some(200),
                 min_recipient_cooldown_secs: 86_400,
                 max_unreplied_outbound: 50,
                 quiet_hours_start: None,

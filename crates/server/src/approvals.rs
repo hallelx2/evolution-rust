@@ -447,12 +447,11 @@ async fn get_approval_detail(
                 .ensure_instance_rate_limit(&instance, &RateLimitDefaults::default())
                 .await?;
             let now = Utc::now();
-            warmup_day = Some(evolution_core::warmup_day(limit.warmup_started_at, now));
-            warmup_cap = Some(evolution_core::warmup_daily_cap(
-                limit.warmup_started_at,
-                now,
-                limit.daily_cap,
-            ));
+            warmup_day = limit
+                .warmup_started_at
+                .map(|start| evolution_core::warmup_day(start, now));
+            warmup_cap =
+                evolution_core::warmup_daily_cap(limit.warmup_started_at, now, limit.daily_cap);
             let recent = state
                 .store
                 .list_recent_sends(instance.id, now - Duration::hours(6))

@@ -147,14 +147,16 @@ pub struct SuppressRecipientInput {
 
 #[derive(Debug, Deserialize)]
 pub struct ConfigureRateLimitInput {
-    pub daily_cap: Option<i64>,
+    #[serde(default, deserialize_with = "crate::fleet::null_is_a_value")]
+    pub daily_cap: Option<Option<i64>>,
     pub min_recipient_cooldown_secs: Option<i64>,
     pub max_unreplied_outbound: Option<i64>,
     pub quiet_hours_start: Option<i64>,
     pub quiet_hours_end: Option<i64>,
     pub jitter_ms_min: Option<i64>,
     pub jitter_ms_max: Option<i64>,
-    pub warmup_started_at: Option<DateTime<Utc>>,
+    #[serde(default, deserialize_with = "crate::fleet::null_is_a_value")]
+    pub warmup_started_at: Option<Option<DateTime<Utc>>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -641,6 +643,8 @@ async fn record_inbound_route(
     auth: AuthContext,
     Path(instance_id): Path<String>,
 ) -> ApiResult<Json<evolution_core::InstanceRateLimit>> {
+    // It lifts the limit on unanswered messages, so an agent may not call it.
+    crate::fleet::require_admin(&auth)?;
     let instance_id = parse_instance_id(&instance_id)?;
     let instance = state.store.get_instance(auth.scope, instance_id).await?;
     state
@@ -682,6 +686,7 @@ async fn configure_rate_limit_route(
     Path(instance_id): Path<String>,
     Json(body): Json<ConfigureRateLimitInput>,
 ) -> ApiResult<Json<evolution_core::InstanceRateLimit>> {
+    crate::fleet::require_admin(&auth)?;
     let instance_id = parse_instance_id(&instance_id)?;
     let instance = state.store.get_instance(auth.scope, instance_id).await?;
     let current = state
@@ -703,7 +708,11 @@ async fn configure_rate_limit_route(
     };
     let updated = state
         .store
-        .configure_instance_rate_limit(instance.id, &defaults, body.warmup_started_at)
+        .configure_instance_rate_limit(
+            instance.id,
+            &defaults,
+            body.warmup_started_at.unwrap_or(current.warmup_started_at),
+        )
         .await?;
     audit(
         &state,
@@ -714,6 +723,8 @@ async fn configure_rate_limit_route(
         Some(instance.tenant_id),
         serde_json::json!({
             "daily_cap": updated.daily_cap,
+            "warmup_started_at": updated.warmup_started_at,
+            "min_recipient_cooldown_secs": updated.min_recipient_cooldown_secs,
             "max_unreplied_outbound": updated.max_unreplied_outbound
         }),
     )

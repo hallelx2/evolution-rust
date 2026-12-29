@@ -39,6 +39,7 @@ async fn fresh_sqlite_applies_timestamped_migrations_in_order() {
             20261229000013,
             20261229000014,
             20261229000015,
+            20261229000016,
         ]
     );
 
@@ -295,4 +296,38 @@ async fn numbers_follow_the_engine_the_server_starts_with() {
         .map(|instance| instance.engine_kind)
         .collect();
     assert_eq!(kinds, ["whatsapp-rust", "whatsapp-rust"]);
+}
+
+#[tokio::test]
+async fn upgrading_keeps_the_limits_a_number_already_had() {
+    let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+    let mut one = pool.acquire().await.unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE instance_rate_limits (
+             instance_id TEXT PRIMARY KEY NOT NULL,
+             daily_cap INTEGER NOT NULL,
+             warmup_started_at TEXT NOT NULL);
+         INSERT INTO instance_rate_limits VALUES ('a', 200, '2026-12-29T00:00:00+00:00');",
+    )
+    .execute(&mut *one)
+    .await
+    .unwrap();
+    let migration = include_str!("../migrations/20261229000016_optional_limits.sql");
+    sqlx::raw_sql(migration).execute(&mut *one).await.unwrap();
+    sqlx::raw_sql("INSERT INTO instance_rate_limits (instance_id) VALUES ('b')")
+        .execute(&mut *one)
+        .await
+        .unwrap();
+    let rows: Vec<(String, Option<i64>, Option<String>)> = sqlx::query_as(
+        "SELECT instance_id, daily_cap, warmup_started_at
+         FROM instance_rate_limits ORDER BY instance_id",
+    )
+    .fetch_all(&mut *one)
+    .await
+    .unwrap();
+    let day = "2026-12-29T00:00:00+00:00".to_string();
+    assert_eq!(
+        rows,
+        [("a".into(), Some(200), Some(day)), ("b".into(), None, None)]
+    );
 }

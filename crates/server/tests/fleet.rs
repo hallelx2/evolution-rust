@@ -496,3 +496,85 @@ async fn request_edit_and_audit_outcome_filters() {
     assert_eq!(status, StatusCode::OK, "{blocked}");
     assert!(blocked.as_array().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn a_new_number_has_no_daily_limit_until_its_owner_sets_one() {
+    let fixture = seed().await;
+    let uri = format!("/api/instances/{}/rate-limits", fixture.instance_a_id);
+    let patch = |body: Value| request(&fixture.app, "PATCH", &uri, &fixture.tenant_a, Some(body));
+    let fleet = || {
+        request(
+            &fixture.app,
+            "GET",
+            "/api/fleet/overview",
+            &fixture.tenant_a,
+            None,
+        )
+    };
+
+    let (_, overview) = fleet().await;
+    let row = &overview["instances"][0];
+    for unset in ["daily_cap", "effective_cap", "warmup_day", "warmup_tier"] {
+        assert!(row[unset].is_null(), "{unset}: {row}");
+    }
+    assert!(overview["warmup_cap_total"].is_null());
+
+    let today = chrono::Utc::now().to_rfc3339();
+    let (status, set) = patch(json!({ "daily_cap": 60, "warmup_started_at": today })).await;
+    assert_eq!(status, StatusCode::OK, "{set}");
+    let (_, overview) = fleet().await;
+    assert_eq!(overview["instances"][0]["daily_cap"], 60);
+    assert_eq!(overview["instances"][0]["effective_cap"], 15);
+    assert_eq!(overview["warmup_cap_total"], 15);
+
+    // Saving something else keeps both; null removes one.
+    patch(json!({ "timezone": "Africa/Lagos" })).await;
+    let (_, kept) = patch(json!({ "warmup_started_at": null })).await;
+    assert_eq!(kept["daily_cap"], 60);
+    assert!(kept["warmup_started_at"].is_null());
+    let (_, cleared) = patch(json!({ "daily_cap": null })).await;
+    assert!(cleared["daily_cap"].is_null());
+
+    for wrong in [0, -5] {
+        for method in ["PATCH", "POST"] {
+            let body = json!({ "daily_cap": wrong });
+            let (status, _) =
+                request(&fixture.app, method, &uri, &fixture.tenant_a, Some(body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {wrong}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_agent_cannot_lift_the_limits_on_its_own_number() {
+    let fixture = seed().await;
+    let instance = fixture
+        .store
+        .list_instances_unscoped()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|instance| instance.id.to_string() == fixture.instance_a_id)
+        .unwrap();
+    let agent = fixture
+        .store
+        .issue_token(AuthScope::Instance {
+            organization_id: instance.organization_id,
+            tenant_id: instance.tenant_id,
+            instance_id: instance.id,
+        })
+        .await
+        .unwrap()
+        .raw_token;
+    for (method, path) in [
+        ("POST", "rate-limits"),
+        ("PATCH", "rate-limits"),
+        ("POST", "inbound-replies"),
+        ("POST", "breaker/reset"),
+        ("POST", "resume"),
+    ] {
+        let uri = format!("/api/instances/{}/{path}", instance.id);
+        let (status, body) = request(&fixture.app, method, &uri, &agent, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {body}");
+    }
+}

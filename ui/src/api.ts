@@ -85,10 +85,10 @@ export type PairingCode = {
 export const PAGE_SIZE = 100;
 export type RateLimit = {
   instance_id: string;
-  daily_cap: number;
+  daily_cap: number | null;
   sent_count: number;
   sent_on_date: string | null;
-  warmup_started_at: string;
+  warmup_started_at: string | null;
   circuit_open: boolean;
   consecutive_errors: number;
   unreplied_outbound: number;
@@ -101,10 +101,10 @@ export type RateLimit = {
 export type FleetRow = {
   instance: Instance;
   health: string;
-  warmup_day: number;
-  warmup_tier: string;
-  daily_cap: number;
-  effective_cap: number;
+  warmup_day: number | null;
+  warmup_tier: string | null;
+  daily_cap: number | null;
+  effective_cap: number | null;
   sent_today: number;
   paused: boolean;
   circuit_open: boolean;
@@ -119,7 +119,7 @@ export type FleetOverview = {
   paused: number;
   tripped: number;
   sent_today: number;
-  warmup_cap_total: number;
+  warmup_cap_total: number | null;
   open_breakers: number;
   awaiting_approvals: number;
   instances: FleetRow[];
@@ -313,7 +313,8 @@ export const api = {
   patchRateLimits: (
     id: string,
     body: {
-      daily_cap?: number;
+      daily_cap?: number | null;
+      warmup_started_at?: string | null;
       quiet_hours_start?: number;
       quiet_hours_end?: number;
       timezone?: string;

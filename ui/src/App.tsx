@@ -510,7 +510,7 @@ function FleetView({
 
   return (
     <section className="space-y-4">
-      <Hero title="Fleet" copy="Connected WhatsApp numbers, warm-up caps, and pairing." />
+      <Hero title="Fleet" copy="Connected WhatsApp numbers, daily limits, and pairing." />
       {error ? <ErrorState message={error} /> : null}
       {overview ? (
         <div className="grid gap-3 md:grid-cols-4">
@@ -521,8 +521,12 @@ function FleetView({
           />
           <HealthCard
             label="Sent today"
-            value={`${overview.sent_today} / ${overview.warmup_cap_total}`}
-            detail="Warm-up adjusted caps"
+            value={
+              overview.warmup_cap_total === null
+                ? String(overview.sent_today)
+                : `${overview.sent_today} / ${overview.warmup_cap_total}`
+            }
+            detail="Set daily limits in Safety"
           />
           <HealthCard
             label="Open breakers"
@@ -555,7 +559,7 @@ function FleetView({
                 <th className="px-3 py-2">Tenant</th>
                 <th className="px-3 py-2">Health</th>
                 <th className="px-3 py-2">Warm-up</th>
-                <th className="px-3 py-2">Cap</th>
+                <th className="px-3 py-2">Sent today</th>
                 <th className="px-3 py-2">24h</th>
                 <th className="px-3 py-2">Breaker</th>
                 <th className="px-3 py-2">Actions</th>
@@ -575,12 +579,16 @@ function FleetView({
                     <Pill tone={healthTone(row.health)}>{row.health}</Pill>
                   </td>
                   <td className="px-3 py-2">
-                    {row.warmup_tier} · day {row.warmup_day}
+                    {row.warmup_day === null ? "Off" : `${row.warmup_tier} · day ${row.warmup_day}`}
                   </td>
                   <td className="px-3 py-2">
-                    <Progress value={row.sent_today} max={row.effective_cap} />
+                    {row.effective_cap === null ? null : (
+                      <Progress value={row.sent_today} max={row.effective_cap} />
+                    )}
                     <p className="text-xs text-[var(--text-3)]">
-                      {row.sent_today}/{row.effective_cap}
+                      {row.effective_cap === null
+                        ? `${row.sent_today} sent · no limit`
+                        : `${row.sent_today}/${row.effective_cap}`}
                     </p>
                   </td>
                   <td className="px-3 py-2">
@@ -1074,7 +1082,8 @@ function ApprovalsView() {
                   </ul>
                 ) : null}
                 <p className="text-xs text-[var(--text-3)]">
-                  Warm-up day {detail.warmup_day ?? "—"} · cap {detail.warmup_cap ?? "—"}
+                  {detail.warmup_day ? `Warm-up day ${detail.warmup_day} · ` : ""}
+                  {detail.warmup_cap ? `daily limit ${detail.warmup_cap}` : "no daily limit"}
                 </p>
                 {detail.risk ? (
                   <div className="grid gap-2 md:grid-cols-2">
@@ -2039,7 +2048,7 @@ function SafetyView({ tenantScope }: { tenantScope: string }) {
 
   return (
     <section className="space-y-4">
-      <Hero title="Safety" copy="Warm-up, quiet hours, one-way ratio, and the emergency kill-switch." />
+      <Hero title="Safety" copy="Daily limits, warm-up, quiet hours, and the emergency kill-switch." />
       {error ? <ErrorState message={error} /> : null}
       {overview ? (
         <div className="grid gap-3 md:grid-cols-4">
@@ -2048,7 +2057,11 @@ function SafetyView({ tenantScope }: { tenantScope: string }) {
           <HealthCard
             label="Sent today"
             value={String(overview.sent_today)}
-            detail={`Cap ${overview.warmup_cap_total}`}
+            detail={
+              overview.warmup_cap_total === null
+                ? "No overall limit"
+                : `Limit ${overview.warmup_cap_total}`
+            }
           />
           <HealthCard label="Open breakers" value={String(overview.open_breakers)} detail="Need reset" />
         </div>
@@ -2056,6 +2069,11 @@ function SafetyView({ tenantScope }: { tenantScope: string }) {
         <Skeleton />
       )}
       <WarmupCurve />
+      <p className="text-xs text-[var(--text-3)]">
+        Limits are yours to set, and start off. WhatsApp can restrict a number that suddenly sends a
+        lot, so a warm-up is worth turning on for a new one: 15 messages a day for 3 days, 40 until
+        day 7, 80 until day 14, then only your daily limit. A day starts at 00:00 UTC.
+      </p>
       <div className="space-y-3">
         {rows.map((row) => {
           const limit = limits[row.instance.id];
@@ -2081,6 +2099,14 @@ function SafetyView({ tenantScope }: { tenantScope: string }) {
               <p className="mt-1 text-xs text-[var(--text-3)]">
                 One-way {row.unreplied_outbound}/{row.max_unreplied_outbound}
               </p>
+              {limit ? (
+                <LimitEditor
+                  key={`${limit.daily_cap}-${limit.warmup_started_at}`}
+                  limit={limit}
+                  today={row.effective_cap}
+                  onSave={(body) => api.patchRateLimits(row.instance.id, body).then(reload)}
+                />
+              ) : null}
               {limit ? (
                 <QuietEditor
                   limit={limit}
@@ -2671,6 +2697,74 @@ function SlotCreateDrawer({
         </button>
       </form>
     </Drawer>
+  );
+}
+
+/** An empty daily limit means none; the warm-up starts on the day it is turned on. */
+function LimitEditor({
+  limit,
+  today,
+  onSave,
+}: {
+  limit: RateLimit;
+  today: number | null;
+  onSave: (body: { daily_cap: number | null; warmup_started_at?: string | null }) => Promise<void>;
+}) {
+  const [cap, setCap] = useState(limit.daily_cap === null ? "" : String(limit.daily_cap));
+  const [warmup, setWarmup] = useState(limit.warmup_started_at !== null);
+  const [error, setError] = useState<string | null>(null);
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    const typed = cap.trim();
+    if (typed && !/^[1-9]\d{0,6}$/.test(typed)) {
+      setError("Use a whole number above 0, or leave it empty for no limit.");
+      return;
+    }
+    setError(null);
+    const changed = warmup !== (limit.warmup_started_at !== null);
+    try {
+      await onSave({
+        daily_cap: typed ? Number(typed) : null,
+        ...(changed ? { warmup_started_at: warmup ? new Date().toISOString() : null } : {}),
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to save the limit");
+    }
+  }
+
+  return (
+    <form onSubmit={submit} className="mt-3 flex flex-wrap items-center gap-3">
+      <label className="flex items-center gap-2 text-xs text-[var(--text-2)]">
+        Messages a day
+        <input
+          value={cap}
+          onChange={(event) => setCap(event.target.value)}
+          inputMode="numeric"
+          placeholder="No limit"
+          className="input w-24 border border-[var(--line)] bg-[var(--bg)] px-2 py-1 text-xs"
+        />
+      </label>
+      <label className="flex items-center gap-2 text-xs text-[var(--text-2)]">
+        <input
+          type="checkbox"
+          checked={warmup}
+          onChange={(event) => setWarmup(event.target.checked)}
+        />
+        Warm up gradually
+      </label>
+      <button type="submit" className="btn border border-[var(--line)] px-2 py-1 text-xs">
+        Save limit
+      </button>
+      <span className="text-xs text-[var(--text-3)]">
+        Now: {today === null ? "no limit" : `${today} a day`}
+      </span>
+      {error ? (
+        <p role="alert" className="w-full text-xs text-[var(--red)]">
+          {error}
+        </p>
+      ) : null}
+    </form>
   );
 }
 

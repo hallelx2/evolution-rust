@@ -194,14 +194,21 @@ Per-instance controls (Overseer / TenantAdmin):
 - Pause / resume sending: `POST /api/instances/{id}/pause`,
   `POST /api/instances/{id}/resume`
 - Circuit-breaker reset: `POST /api/instances/{id}/breaker/reset`
-- Quiet hours and timezone: `PATCH /api/instances/{id}/rate-limits`
-  (`quiet_hours_start`, `quiet_hours_end`, `timezone`, `daily_cap`)
+- Daily limit, warm-up, quiet hours and timezone:
+  `PATCH /api/instances/{id}/rate-limits` (`daily_cap`, `warmup_started_at`,
+  `quiet_hours_start`, `quiet_hours_end`, `timezone`)
 - Emergency kill-switch: `POST /api/fleet/kill-switch` with
   `{ "paused": true }` for every instance in the caller's scope, or
   `{ "paused": true, "instance_id": "…" }` for one number. The Safety view
   requires typing `STOP` before it fires the fleet-wide pause.
 
-Warm-up tiers shown in the UI come from `warmup_day` / `warmup_daily_cap` in
+**A new number has no daily limit and no warm-up.** Set either on the Safety
+page, or with `PATCH`: `{"daily_cap": 60}`, or `{"daily_cap": null}` for none.
+Warm-up is on while `warmup_started_at` holds its first day. WhatsApp can
+restrict a number that suddenly sends a lot, so turn it on for a new one. Tokens
+for one number cannot change its limits.
+
+While warm-up is on, the tiers shown in the UI come from `warmup_day` / `warmup_daily_cap` in
 `crates/core/src/outreach.rs` and `warmup_tier` in `crates/server/src/fleet.rs`:
 
 | Tier | Instance age | Daily cap |
@@ -209,7 +216,7 @@ Warm-up tiers shown in the UI come from `warmup_day` / `warmup_daily_cap` in
 | T1 | days 1–3 | 15 (or the configured `daily_cap`, whichever is lower) |
 | T2 | days 4–7 | 40 |
 | T3 | days 8–14 | 80 |
-| T4 | day 15+ | configured `daily_cap` (default **200**) |
+| T4 | day 15+ | configured `daily_cap`, or no limit |
 
 The start date is day 1. Quiet hours accept hours `0..=23` in the instance
 timezone. Supported timezone labels include `UTC`, `GMT`, `UTC+1`,
@@ -511,7 +518,7 @@ Rate-limit defaults stored per instance (`RateLimitDefaults`):
 
 | Field | Default |
 |---|---|
-| `daily_cap` | 200 |
+| `daily_cap` / `warmup_started_at` | unset: no limit |
 | `min_recipient_cooldown_secs` | 86,400 |
 | `max_unreplied_outbound` | 50 |
 | `quiet_hours_start` / `quiet_hours_end` | unset |
@@ -785,7 +792,7 @@ An opt-out holds however the number is written (`+234 801…`, `234801…`,
 | `GET` | `/api/inbound-messages/{message_id}/media` | The file of a received message, up to 16 MB |
 | `POST` | `/api/instances/{instance_id}/stage-send` | Draft outbound (`to`, `text`); InstanceAgent allowed |
 | `GET` | `/api/instances/{instance_id}/recipient-state?recipient=` | Opt-out and cooldown |
-| `POST` | `/api/instances/{instance_id}/inbound-replies` | Reset unreplied outbound counter |
+| `POST` | `/api/instances/{instance_id}/inbound-replies` | Reset unreplied outbound counter (not with a token for one number) |
 | `POST` | `/api/tenants/{tenant_id}/recipient-suppressions` | Opt out a recipient |
 | `GET` | `/api/approvals` | Unified draft queue |
 | `GET` | `/api/approvals/{approval_id}` | Detail, spintax preview, risk meters |
