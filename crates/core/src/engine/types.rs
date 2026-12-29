@@ -1,3 +1,4 @@
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -13,6 +14,35 @@ pub struct PairingQr {
     pub state: String,
     pub code: Option<String>,
     pub base64: Option<String>,
+}
+
+/// The code a person types on their phone under "Link with phone number".
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PairingCode {
+    pub instance_name: String,
+    pub code: String,
+    pub expires_in_secs: u64,
+}
+
+/// A message that reached a native session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboundEvent {
+    pub message_id: String,
+    pub chat_id: String,
+    pub from_me: bool,
+    pub push_name: Option<String>,
+    pub text: Option<String>,
+    pub timestamp: Option<i64>,
+}
+
+pub type SinkError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Where a native session puts incoming messages. `Ok` means they are stored:
+/// only then is WhatsApp told that they arrived. The same message can come
+/// again, so storing it must be idempotent.
+#[async_trait]
+pub trait InboundSink: Send + Sync {
+    async fn store(&self, instance_name: &str, events: &[InboundEvent]) -> Result<(), SinkError>;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -55,6 +85,8 @@ pub enum EngineError {
     Status { status: u16, body: String },
     #[error("engine response could not be parsed: {0}")]
     Parse(String),
+    #[error("this engine does not support {0}")]
+    Unsupported(&'static str),
     #[error("instance `{0}` is not registered on the mock engine")]
     UnknownInstance(String),
 }

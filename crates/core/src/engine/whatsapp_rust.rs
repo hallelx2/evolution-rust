@@ -1,13 +1,17 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use tokio::sync::Mutex;
 
 use super::{
-    Chat, EngineError, InstanceStatus, Message, SendTextRequest, SentMessage, WhatsAppEngine,
+    Chat, EngineError, InboundEvent, InboundSink, InstanceStatus, Message, PairingCode, PairingQr,
+    SendTextRequest, SentMessage, SinkError, WhatsAppEngine,
 };
 
+#[cfg(any(test, feature = "native-whatsapp-rust"))]
+#[cfg_attr(not(feature = "native-whatsapp-rust"), allow(dead_code))]
+mod cache;
 #[cfg(feature = "native-whatsapp-rust")]
 mod live;
 
@@ -27,6 +31,14 @@ pub trait NativeTransport: Send + Sync {
         instance_name: &str,
         request: SendTextRequest,
     ) -> Result<SentMessage, EngineError>;
+    async fn pairing_qr(&self, instance_name: &str) -> Result<PairingQr, EngineError>;
+    async fn pairing_code(
+        &self,
+        instance_name: &str,
+        phone: &str,
+    ) -> Result<PairingCode, EngineError>;
+    /// Set once, before the first session starts.
+    fn set_inbound_sink(&self, sink: Arc<dyn InboundSink>);
     async fn seed_instance(&self, instance_name: &str, state: &str);
     async fn seed_chat(&self, instance_name: &str, chat: Chat);
     async fn seed_message(&self, instance_name: &str, message: Message);
@@ -40,14 +52,33 @@ struct InstanceData {
 }
 
 /// In-process WhatsApp session stand-in. No sockets, pairing, or credentials.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct SimulatedTransport {
     inner: Arc<Mutex<HashMap<String, InstanceData>>>,
+    sink: Arc<OnceLock<Arc<dyn InboundSink>>>,
 }
 
 impl SimulatedTransport {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Act as WhatsApp delivering a message. `Ok` stands for the
+    /// acknowledgement; on `Err` WhatsApp would deliver it again.
+    pub async fn receive(&self, instance_name: &str, event: InboundEvent) -> Result<(), SinkError> {
+        if let Some(sink) = self.sink.get() {
+            sink.store(instance_name, std::slice::from_ref(&event))
+                .await?;
+        }
+        let message = Message {
+            id: event.message_id,
+            chat_id: event.chat_id,
+            from_me: event.from_me,
+            text: event.text,
+            timestamp: event.timestamp,
+        };
+        self.seed_message(instance_name, message).await;
+        Ok(())
     }
 }
 
@@ -128,6 +159,36 @@ impl NativeTransport for SimulatedTransport {
         })
     }
 
+    async fn pairing_qr(&self, instance_name: &str) -> Result<PairingQr, EngineError> {
+        let state = self.instance_status(instance_name).await?.state;
+        let code = (state != "open").then(|| format!("simulated-qr-{instance_name}"));
+        Ok(PairingQr {
+            instance_name: instance_name.to_string(),
+            state,
+            code,
+            base64: None,
+        })
+    }
+
+    async fn pairing_code(
+        &self,
+        instance_name: &str,
+        _phone: &str,
+    ) -> Result<PairingCode, EngineError> {
+        if self.instance_status(instance_name).await?.state == "open" {
+            return Err(EngineError::Http("the instance is already paired".into()));
+        }
+        Ok(PairingCode {
+            instance_name: instance_name.to_string(),
+            code: "SIMU-LATE".into(),
+            expires_in_secs: 180,
+        })
+    }
+
+    fn set_inbound_sink(&self, sink: Arc<dyn InboundSink>) {
+        let _ = self.sink.set(sink);
+    }
+
     async fn seed_instance(&self, instance_name: &str, state: &str) {
         let mut guard = self.inner.lock().await;
         guard.insert(
@@ -204,6 +265,11 @@ impl WhatsappRustEngine {
         Ok(Self::simulated())
     }
 
+    /// Where incoming messages go. Set it before any session starts.
+    pub fn set_inbound_sink(&self, sink: Arc<dyn InboundSink>) {
+        self.transport.set_inbound_sink(sink);
+    }
+
     pub async fn seed_instance(&self, instance_name: &str, state: &str) {
         self.transport.seed_instance(instance_name, state).await;
     }
@@ -241,6 +307,18 @@ impl WhatsAppEngine for WhatsappRustEngine {
         request: SendTextRequest,
     ) -> Result<SentMessage, EngineError> {
         self.transport.send_text(instance_name, request).await
+    }
+
+    async fn pairing_qr(&self, instance_name: &str) -> Result<PairingQr, EngineError> {
+        self.transport.pairing_qr(instance_name).await
+    }
+
+    async fn pairing_code(
+        &self,
+        instance_name: &str,
+        phone: &str,
+    ) -> Result<PairingCode, EngineError> {
+        self.transport.pairing_code(instance_name, phone).await
     }
 }
 

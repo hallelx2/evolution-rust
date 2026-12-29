@@ -105,6 +105,11 @@ impl From<EngineError> for ApiError {
     fn from(value: EngineError) -> Self {
         match value {
             EngineError::UnknownInstance(_) => Self::not_found(),
+            EngineError::Unsupported(_) => Self {
+                status: StatusCode::NOT_IMPLEMENTED,
+                code: "unsupported",
+                message: value.to_string(),
+            },
             EngineError::Http(_)
             | EngineError::Unconfirmed(_)
             | EngineError::Status { .. }

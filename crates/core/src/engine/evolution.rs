@@ -4,9 +4,12 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::{
-    Chat, EngineError, InstanceStatus, Message, PairingQr, SendTextRequest, SentMessage,
-    WhatsAppEngine,
+    Chat, EngineError, InstanceStatus, Message, PairingCode, PairingQr, SendTextRequest,
+    SentMessage, WhatsAppEngine,
 };
+
+/// WhatsApp accepts a pairing code for about three minutes.
+const PAIRING_CODE_SECS: u64 = 180;
 
 /// Evolution API `v2.3.7` REST adapter.
 ///
@@ -150,6 +153,24 @@ impl WhatsAppEngine for EvolutionAdapter {
             })))
             .await?;
         parse_sent(value, &request)
+    }
+
+    async fn pairing_code(
+        &self,
+        instance_name: &str,
+        phone: &str,
+    ) -> Result<PairingCode, EngineError> {
+        let path = format!("/instance/connect/{instance_name}");
+        let request = self.client.get(self.url(&path)).query(&[("number", phone)]);
+        let value = self.send(request).await?;
+        let code = value.get("pairingCode").and_then(Value::as_str);
+        Ok(PairingCode {
+            instance_name: instance_name.to_string(),
+            code: code
+                .ok_or_else(|| EngineError::Parse("no pairing code in the response".into()))?
+                .to_string(),
+            expires_in_secs: PAIRING_CODE_SECS,
+        })
     }
 
     async fn pairing_qr(&self, instance_name: &str) -> Result<PairingQr, EngineError> {

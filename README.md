@@ -666,6 +666,7 @@ Error bodies are `{ "error": "<code>", "message": "<text>" }` with codes
 | `GET` | `/api/instances/{instance_id}` | Instance record |
 | `GET` | `/api/instances/{instance_id}/status` | Engine connection state |
 | `GET` | `/api/instances/{instance_id}/qr` | Pairing QR / code |
+| `POST` | `/api/instances/{instance_id}/pairing-code` | `{ "phone": "+234…" }` returns a code to type on the phone. Administrators only |
 | `GET` | `/api/instances/{instance_id}/chats` | Engine chat list |
 | `GET` | `/api/instances/{instance_id}/messages?chat_id=` | Engine messages |
 | `POST` | `/api/instances/{instance_id}/messages` | Live text send (`to`, `text`); InstanceAgent forbidden |
@@ -793,14 +794,11 @@ an `id` they have already handled.
 These items are follow-on work. They are not implemented as finished
 product surfaces on `main`.
 
-- **Live WhatsApp soak testing and media parity for native `whatsapp-rust`.**
-  The native adapter already compiles behind `--features native-whatsapp-rust`.
-  Default native mode is an in-process simulated transport. Live mode
-  (`WHATSAPP_RUST_LIVE=1`) binds `whatsapp-rust` 0.9 sessions under
-  `WHATSAPP_RUST_STORE_DIR`. The `WhatsAppEngine` trait today covers
-  connection status, chats, text messages, text send, and pairing QR.
-  Image, audio, and document send/receive are not on that trait. Long-running
-  live soak tests against real WhatsApp accounts are still outstanding.
+- **Live WhatsApp soak test and media for native `whatsapp-rust`.** The
+  native engine pairs by QR or phone number, stores incoming messages before
+  it acknowledges them to WhatsApp, and sends text. Image, audio and document
+  send/receive are not on the `WhatsAppEngine` trait yet, and no long run
+  against a real number has been recorded (#32).
 - **Incoming-message automations and a plugin layer** on top of the
   tenant-scoped HMAC webhook router. Today, accepted `messages.upsert`
   events are stored, shown in the inbox, and fanned out to tenant
@@ -828,7 +826,7 @@ at startup.
 ## Engine adapters
 
 `WhatsAppEngine` methods: `instance_status`, `list_chats`, `get_messages`,
-`send_text`, and `pairing_qr`.
+`send_text`, `pairing_qr` and `pairing_code`.
 
 | Engine | Selection | Behavior |
 |---|---|---|
@@ -838,3 +836,9 @@ at startup.
 
 Callers pass the engine-native instance name only after the control plane
 has resolved ownership.
+
+With the live native engine, a message is acknowledged to WhatsApp only after
+it is committed here, so a crash or a full disk means WhatsApp sends it again,
+not that it is lost. When the phone unlinks a session, its files are renamed to
+`{engine_name}.unlinked-{time}.db` on the next pairing request and a new device
+is created.

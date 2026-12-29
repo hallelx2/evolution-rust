@@ -9,6 +9,8 @@ description = "HTTP control plane with scoped auth, tenant isolation, and audit 
 
 [dependencies]
 axum.workspace = true
+async-trait.workspace = true
+futures-util.workspace = true
 chrono.workspace = true
 evolution-core.workspace = true
 flate2.workspace = true

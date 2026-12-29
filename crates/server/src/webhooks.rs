@@ -4,7 +4,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use evolution_core::{
-    AuthContext, InboundMessage, InstanceId, NewInboundMessage, PairingQr, TenantId,
+    AuthContext, InboundMessage, InstanceId, NewInboundMessage, PairingCode, PairingQr, TenantId,
     WebhookSubscription,
 };
 use hmac::{Hmac, Mac};
@@ -38,6 +38,10 @@ pub fn api_router() -> Router<AppState> {
             post(rotate_webhook_secret),
         )
         .route("/api/instances/{instance_id}/qr", get(instance_qr))
+        .route(
+            "/api/instances/{instance_id}/pairing-code",
+            post(instance_pairing_code),
+        )
 }
 
 async fn receive_evolution_webhook(
@@ -272,6 +276,47 @@ async fn instance_qr(
         }
     }
     Ok(Json(qr))
+}
+
+#[derive(Deserialize)]
+struct PairingCodeBody {
+    phone: String,
+}
+
+async fn instance_pairing_code(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(instance_id): Path<String>,
+    Json(body): Json<PairingCodeBody>,
+) -> ApiResult<Json<PairingCode>> {
+    if !auth.scope.can_administer() {
+        return Err(ApiError::forbidden());
+    }
+    let instance_id = parse_instance_id(&instance_id)?;
+    let instance = state.store.get_instance(auth.scope, instance_id).await?;
+    let phone: String = body.phone.chars().filter(char::is_ascii_digit).collect();
+    if !(7..=15).contains(&phone.len()) || phone.starts_with('0') {
+        return Err(ApiError::bad_request(
+            "phone must include the country code, for example +2348012345678",
+        ));
+    }
+    let code = state
+        .engine
+        .pairing_code(&instance.engine_name, &phone)
+        .await
+        .map_err(ApiError::from)?;
+    state
+        .store
+        .append_audit(
+            &auth,
+            "instance.pairing_code",
+            "whatsapp_instance",
+            Some(instance.id.to_string()),
+            Some(instance.tenant_id),
+            json!({ "phone_ends": &phone[phone.len() - 4..] }),
+        )
+        .await?;
+    Ok(Json(code))
 }
 
 fn pairing_qr_svg_data_url(payload: &str) -> Option<String> {

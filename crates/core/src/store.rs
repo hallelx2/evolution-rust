@@ -661,6 +661,21 @@ impl Store {
         Ok(instance)
     }
 
+    /// The instance behind an engine session. Should an old database hold the
+    /// name twice, the first owner keeps it.
+    pub async fn instance_by_engine_name(&self, engine_name: &str) -> Result<WhatsAppInstance> {
+        let row = sqlx::query(
+            "SELECT id, organization_id, tenant_id, name, engine_name, engine_kind, status, created_at
+             FROM whatsapp_instances WHERE engine_name = ?
+             ORDER BY created_at LIMIT 1",
+        )
+        .bind(engine_name)
+        .fetch_optional(self.reader())
+        .await?
+        .ok_or(CoreError::NotFound)?;
+        instance_from_row(&row)
+    }
+
     /// Names held by more than one organisation, from before that was refused.
     pub async fn shared_engine_names(&self) -> Result<Vec<String>> {
         let names = sqlx::query_scalar(

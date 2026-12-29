@@ -1,11 +1,14 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use evolution_core::{AuthScope, MockEngine, Store};
+use evolution_core::{
+    AuthScope, InboundEvent, MockEngine, SimulatedTransport, Store, WhatsappRustEngine,
+};
 use evolution_server::{app, deliveries, AppState};
 use hmac::{Hmac, Mac};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use sha2::Sha256;
+use std::sync::Arc;
 use tower::ServiceExt;
 use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -598,4 +601,104 @@ async fn background_loop_isolates_a_slow_subscriber() {
         .expect("the quick subscriber waited for the slow one");
     // One request in flight per subscriber, never the same delivery twice.
     assert_eq!(slow.received_requests().await.unwrap().len(), 1);
+}
+
+/// The same fixture on the native engine, with a handle to act as WhatsApp.
+async fn native(state: &str) -> (Fixture, SimulatedTransport) {
+    let mut fixture = seed().await;
+    let whatsapp = SimulatedTransport::new();
+    let engine = WhatsappRustEngine::with_transport(Arc::new(whatsapp.clone()));
+    engine.seed_instance("line-a", state).await;
+    fixture.state.engine = Arc::new(engine.clone());
+    fixture.state.native_engine = Some(engine);
+    fixture.state.mock_engine = None;
+    fixture.state.connect_native_inbound();
+    fixture.app = app(fixture.state.clone());
+    (fixture, whatsapp)
+}
+
+fn event(id: &str) -> InboundEvent {
+    InboundEvent {
+        message_id: id.into(),
+        chat_id: "111@s.whatsapp.net".into(),
+        from_me: false,
+        push_name: Some("Alice".into()),
+        text: Some("from the phone".into()),
+        timestamp: Some(1_700_000_000),
+    }
+}
+
+#[tokio::test]
+async fn native_message_is_stored_once_and_reaches_subscribers() {
+    let (fixture, whatsapp) = native("open").await;
+    let subscriber = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(body_partial_json(
+            json!({ "provider_message_id": "wa-1", "text": "from the phone" }),
+        ))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&subscriber)
+        .await;
+    subscribe(&fixture, format!("{}/agent", subscriber.uri())).await;
+
+    whatsapp.receive("line-a", event("wa-1")).await.unwrap();
+    // WhatsApp repeats a message whose acknowledgement was lost.
+    whatsapp.receive("line-a", event("wa-1")).await.unwrap();
+    assert_eq!(fixture.store.count_inbound_messages().await.unwrap(), 1);
+    assert_eq!(deliveries::deliver_due(&fixture.state).await.unwrap(), 1);
+
+    let token = Some(fixture.tenant_b_token.as_str());
+    let (_, other) = api(&fixture.app, "GET", "/api/inbound-messages", token, None).await;
+    assert_eq!(other, json!([]), "another tenant must not see it");
+}
+
+#[tokio::test]
+async fn native_message_is_not_acknowledged_until_stored() {
+    let (fixture, whatsapp) = native("open").await;
+    let fail = "CREATE TRIGGER fail BEFORE INSERT ON inbound_messages
+                BEGIN SELECT RAISE(ABORT, 'disk full'); END";
+    sqlx::query(fail)
+        .execute(fixture.store.pool())
+        .await
+        .unwrap();
+    assert!(whatsapp.receive("line-a", event("wa-2")).await.is_err());
+
+    sqlx::query("DROP TRIGGER fail")
+        .execute(fixture.store.pool())
+        .await
+        .unwrap();
+    whatsapp.receive("line-a", event("wa-2")).await.unwrap();
+    assert_eq!(fixture.store.count_inbound_messages().await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn pairing_code_is_for_administrators_of_the_line() {
+    let (fixture, _) = native("close").await;
+    let path = format!("/api/instances/{}/pairing-code", fixture.instance_a_id);
+    let good = json!({ "phone": "+234 801 234 5678" });
+    let ask = |token: String, body: Value| {
+        let (app, path) = (fixture.app.clone(), path.clone());
+        async move { api(&app, "POST", &path, Some(&token), Some(body)).await }
+    };
+
+    let (status, body) = ask(fixture.tenant_a_token.clone(), good.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["code"], "SIMU-LATE");
+    let (status, _) = ask(fixture.tenant_b_token.clone(), good.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    for bad in ["", "123", "0801234567", "call me"] {
+        let (status, _) = ask(fixture.tenant_a_token.clone(), json!({ "phone": bad })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    let instance = fixture.store.list_instances_unscoped().await.unwrap();
+    let line = instance.iter().find(|i| i.engine_name == "line-a").unwrap();
+    let agent = AuthScope::Instance {
+        organization_id: line.organization_id,
+        tenant_id: line.tenant_id,
+        instance_id: line.id,
+    };
+    let agent = fixture.store.issue_token(agent).await.unwrap();
+    let (status, _) = ask(agent.raw_token, good).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }

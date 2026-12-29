@@ -6,6 +6,7 @@ pub mod deliveries;
 mod error;
 mod fleet;
 mod mcp;
+mod native_inbound;
 mod outreach_routes;
 mod routes;
 mod ui;
@@ -73,6 +74,17 @@ impl AppState {
             mcp_service_secret: None,
             http: pooled_http_client(),
             deliveries: Arc::default(),
+        }
+    }
+
+    /// Send messages from native sessions to the inbox and to subscribers.
+    /// Call it before any session starts.
+    pub fn connect_native_inbound(&self) {
+        if let Some(native) = &self.native_engine {
+            native.set_inbound_sink(Arc::new(native_inbound::StoreSink {
+                store: self.store.clone(),
+                deliveries: Arc::clone(&self.deliveries),
+            }));
         }
     }
 
