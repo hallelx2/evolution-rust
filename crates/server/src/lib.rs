@@ -2,6 +2,7 @@
 
 mod approvals;
 mod auth;
+pub mod deliveries;
 mod error;
 mod fleet;
 mod mcp;
@@ -31,6 +32,8 @@ pub struct AppState {
     pub bootstrap_secret: Option<String>,
     pub mcp_service_secret: Option<String>,
     pub http: reqwest::Client,
+    /// Wakes the subscriber delivery loop when a message is stored.
+    pub deliveries: Arc<tokio::sync::Notify>,
 }
 
 impl AppState {
@@ -43,6 +46,7 @@ impl AppState {
             bootstrap_secret: None,
             mcp_service_secret: None,
             http: pooled_http_client(),
+            deliveries: Arc::default(),
         }
     }
 
@@ -55,6 +59,7 @@ impl AppState {
             bootstrap_secret: None,
             mcp_service_secret: None,
             http: pooled_http_client(),
+            deliveries: Arc::default(),
         }
     }
 
@@ -67,6 +72,7 @@ impl AppState {
             bootstrap_secret: None,
             mcp_service_secret: None,
             http: pooled_http_client(),
+            deliveries: Arc::default(),
         }
     }
 

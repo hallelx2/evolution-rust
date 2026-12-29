@@ -33,8 +33,8 @@ pub use ids::{
     WebhookDeliveryId, WebhookSubscriptionId,
 };
 pub use inbox::{
-    InboundMessage, InsertInboundResult, NewInboundMessage, WebhookDelivery, WebhookInstanceAuth,
-    WebhookSubscription,
+    DueDelivery, InboundMessage, InsertInboundResult, NewInboundMessage, WebhookDelivery,
+    WebhookInstanceAuth, WebhookSubscription,
 };
 pub use models::{
     AuditLog, AuditLogFilter, AuthContext, AuthScope, ContactNote, IssuedToken, Organization,

@@ -12,7 +12,8 @@ macro_rules! typed_id {
 
         impl $name {
             pub fn new() -> Self {
-                Self(Uuid::new_v4())
+                // Time-ordered, so new rows land at the end of the index.
+                Self(Uuid::now_v7())
             }
         }
 
