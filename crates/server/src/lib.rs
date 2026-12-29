@@ -3,6 +3,7 @@
 mod actions;
 mod approvals;
 mod auth;
+pub mod automations;
 pub mod deliveries;
 mod error;
 mod fleet;
@@ -36,6 +37,8 @@ pub struct AppState {
     pub http: reqwest::Client,
     /// Wakes the subscriber delivery loop when a message is stored.
     pub deliveries: Arc<tokio::sync::Notify>,
+    /// Wakes the automation rules when a message is stored.
+    pub automations: Arc<tokio::sync::Notify>,
 }
 
 impl AppState {
@@ -49,6 +52,7 @@ impl AppState {
             mcp_service_secret: None,
             http: pooled_http_client(),
             deliveries: Arc::default(),
+            automations: Arc::default(),
         }
     }
 
@@ -62,6 +66,7 @@ impl AppState {
             mcp_service_secret: None,
             http: pooled_http_client(),
             deliveries: Arc::default(),
+            automations: Arc::default(),
         }
     }
 
@@ -75,6 +80,7 @@ impl AppState {
             mcp_service_secret: None,
             http: pooled_http_client(),
             deliveries: Arc::default(),
+            automations: Arc::default(),
         }
     }
 
@@ -85,6 +91,7 @@ impl AppState {
             native.set_inbound_sink(Arc::new(native_inbound::StoreSink {
                 store: self.store.clone(),
                 deliveries: Arc::clone(&self.deliveries),
+                automations: Arc::clone(&self.automations),
             }));
         }
     }
@@ -117,6 +124,7 @@ pub fn app(state: AppState) -> Router {
         .merge(outreach_routes::api_router())
         .merge(fleet::api_router())
         .merge(approvals::api_router())
+        .merge(automations::api_router())
         .merge(webhooks::api_router())
         .merge(mcp::router())
         .layer(middleware::from_fn_with_state(

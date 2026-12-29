@@ -183,6 +183,29 @@ export type TokenMeta = {
   last_used_at: string | null;
   revoked_at: string | null;
 };
+export type Condition =
+  | { type: "keyword"; words: string[]; whole_message: boolean }
+  | { type: "regex"; pattern: string }
+  | { type: "first_contact" }
+  | { type: "out_of_hours"; open: number; close: number; timezone: string; days: string[] };
+export type Action =
+  | { type: "reply"; text: string }
+  | { type: "opt_out" }
+  | { type: "note"; text: string }
+  | { type: "notify"; subscription_id: string };
+export type RuleInput = {
+  name: string;
+  instance_id: string | null;
+  enabled: boolean;
+  when: Condition[];
+  then: Action[];
+};
+export type AutomationRule = RuleInput & {
+  id: string;
+  tenant_id: string;
+  run_count: number;
+  last_run_at: string | null;
+};
 export type WebhookSub = { id: string; tenant_id: string; url: string };
 export type WebhookDelivery = {
   id: string;
@@ -347,6 +370,25 @@ export const api = {
     request(`/api/approvals/${id}/request-edit`, {
       method: "POST",
       body: JSON.stringify({ note }),
+    }),
+  automations: (tenantId: string) =>
+    request<AutomationRule[]>(`/api/automations?tenant_id=${tenantId}`),
+  createAutomation: (tenantId: string, rule: RuleInput) =>
+    request<AutomationRule>("/api/automations", {
+      method: "POST",
+      body: JSON.stringify({ tenant_id: tenantId, ...rule }),
+    }),
+  updateAutomation: (id: string, rule: RuleInput) =>
+    request<AutomationRule>(`/api/automations/${id}`, {
+      method: "PUT",
+      body: JSON.stringify(rule),
+    }),
+  deleteAutomation: (id: string) => request(`/api/automations/${id}`, { method: "DELETE" }),
+  autoSend: (id: string) => request<{ enabled: boolean }>(`/api/instances/${id}/auto-send`),
+  setAutoSend: (id: string, enabled: boolean) =>
+    request<{ enabled: boolean }>(`/api/instances/${id}/auto-send`, {
+      method: "PUT",
+      body: JSON.stringify({ enabled }),
     }),
   tokens: () => request<TokenMeta[]>("/api/tokens"),
   issueToken: (body: unknown) =>

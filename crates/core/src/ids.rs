@@ -60,6 +60,7 @@ typed_id!(OutboundJobId);
 typed_id!(InboundMessageId);
 typed_id!(WebhookSubscriptionId);
 typed_id!(WebhookDeliveryId);
+typed_id!(AutomationRuleId);
 
 #[cfg(test)]
 mod tests {

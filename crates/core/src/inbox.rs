@@ -654,11 +654,23 @@ pub(crate) async fn queue_deliveries(
     if subscriptions.is_empty() {
         return Ok(());
     }
-    let event = serde_json::json!({
+    let event = (
+        "messages.upsert",
+        message_event(message, "messages.upsert").to_string(),
+    );
+    for subscription in subscriptions {
+        let id = WebhookDeliveryId::new();
+        insert_delivery(conn, id, &subscription, message, &event, message.created_at).await?;
+    }
+    Ok(())
+}
+
+pub(crate) fn message_event(message: &InboundMessage, event: &str) -> serde_json::Value {
+    serde_json::json!({
         "id": message.id.to_string(),
-        "event": "messages.upsert",
+        "event": event,
         "organization_id": message.organization_id.to_string(),
-        "tenant_id": tenant,
+        "tenant_id": message.tenant_id.to_string(),
         "instance_id": message.instance_id.to_string(),
         "provider_message_id": message.provider_message_id,
         "chat_id": message.chat_id,
@@ -667,26 +679,35 @@ pub(crate) async fn queue_deliveries(
         "text": message.text,
         "timestamp": message.message_timestamp,
     })
-    .to_string();
-    let now = message.created_at.to_rfc3339();
-    for subscription in subscriptions {
-        sqlx::query(
-            "INSERT INTO webhook_deliveries
-             (id, subscription_id, inbound_message_id, organization_id, tenant_id, event_type,
-              payload, status, attempts, next_attempt_at, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, 'messages.upsert', ?, 'pending', 0, ?, ?, ?)",
-        )
-        .bind(WebhookDeliveryId::new().to_string())
-        .bind(subscription)
-        .bind(message.id.to_string())
-        .bind(message.organization_id.to_string())
-        .bind(&tenant)
-        .bind(&event)
-        .bind(&now)
-        .bind(&now)
-        .bind(&now)
-        .execute(&mut *conn)
-        .await?;
-    }
+}
+
+/// `event` is its type and its payload.
+pub(crate) async fn insert_delivery(
+    conn: &mut sqlx::sqlite::SqliteConnection,
+    id: WebhookDeliveryId,
+    subscription: &str,
+    message: &InboundMessage,
+    event: &(&str, String),
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let now = now.to_rfc3339();
+    sqlx::query(
+        "INSERT INTO webhook_deliveries
+         (id, subscription_id, inbound_message_id, organization_id, tenant_id, event_type,
+          payload, status, attempts, next_attempt_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?)",
+    )
+    .bind(id.to_string())
+    .bind(subscription)
+    .bind(message.id.to_string())
+    .bind(message.organization_id.to_string())
+    .bind(message.tenant_id.to_string())
+    .bind(event.0)
+    .bind(&event.1)
+    .bind(&now)
+    .bind(&now)
+    .bind(&now)
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }

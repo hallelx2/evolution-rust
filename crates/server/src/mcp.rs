@@ -856,8 +856,9 @@ async fn tool_stage_send(
         return Ok(tool_err("to and text are required"));
     }
 
+    // An agent's message always waits for a person, whatever the policy.
     let auto_send = match state.store.auto_send_policy(auth.scope, instance.id).await {
-        Ok(flag) => flag,
+        Ok(flag) => flag && auth.scope.can_administer(),
         Err(err) => return core_to_tool(err),
     };
 

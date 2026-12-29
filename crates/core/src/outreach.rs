@@ -1011,7 +1011,7 @@ impl Store {
                 SELECT j.*, ROW_NUMBER() OVER (
                     PARTITION BY j.instance_id
                     ORDER BY
-                        CASE WHEN j.staged_send_id IS NOT NULL AND EXISTS (
+                        CASE WHEN g.automation_rule_id IS NULL AND g.id IS NOT NULL AND EXISTS (
                                 SELECT 1 FROM inbound_messages m
                                 WHERE m.instance_id = j.instance_id
                                   AND m.chat_id IN (j.recipient, j.recipient || '@s.whatsapp.net')
@@ -1746,9 +1746,12 @@ impl Store {
 
     /// Whether this person has written since we last sent them anything. An
     /// approved reply to them is a conversation, which the cooldown is not for.
+    /// A rule's reply always waits it out.
     pub async fn is_waiting_for_reply(&self, job: &OutboundJob) -> Result<bool> {
         Ok(sqlx::query_scalar(
             "SELECT EXISTS (
+                SELECT 1 FROM staged_sends WHERE id = ?4 AND automation_rule_id IS NULL
+             ) AND EXISTS (
                 SELECT 1 FROM inbound_messages m
                 WHERE m.instance_id = ?1 AND m.chat_id IN (?2, ?2 || '@s.whatsapp.net')
                   AND m.from_me = 0
@@ -1760,6 +1763,7 @@ impl Store {
         .bind(job.instance_id.to_string())
         .bind(&job.recipient)
         .bind(job.tenant_id.to_string())
+        .bind(job.staged_send_id.map(|id| id.to_string()))
         .fetch_one(self.reader())
         .await?)
     }
@@ -1791,7 +1795,7 @@ impl Store {
 
 /// One spelling per phone number, so that an opt-out holds however the number is
 /// written. Groups and hidden ids keep theirs. Migration 12 does the same.
-fn recipient_key(raw: &str) -> String {
+pub(crate) fn recipient_key(raw: &str) -> String {
     let raw = raw.trim();
     let number = raw
         .strip_suffix("@s.whatsapp.net")
