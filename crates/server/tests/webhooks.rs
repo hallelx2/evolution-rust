@@ -792,3 +792,39 @@ async fn an_agent_for_one_line_cannot_read_another_lines_deliveries() {
     }
     assert_eq!(seen, [0, 1]);
 }
+
+/// JSON escapes line breaks, quotes and often emoji, so this is ordinary text.
+#[tokio::test]
+async fn text_with_line_breaks_quotes_and_escaped_emoji_is_stored() {
+    let fixture = seed().await;
+    let headers = [("x-webhook-secret", fixture.secret_a.as_str())];
+    let mut payload = upsert_payload("esc-1", "one\ntwo \"three\" 😀");
+    payload["data"]["pushName"] = json!("Ada \"A\" Ö");
+    let (status, body) =
+        post_webhook(&fixture.app, &fixture.instance_a_id, &headers, &payload).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, messages) = api(
+        &fixture.app,
+        "GET",
+        "/api/inbound-messages",
+        Some(&fixture.tenant_a_token),
+        None,
+    )
+    .await;
+    assert_eq!(messages[0]["text"], "one\ntwo \"three\" 😀");
+    assert_eq!(messages[0]["push_name"], "Ada \"A\" Ö");
+
+    let long = json!({ "low": 1700000000, "high": 0, "unsigned": true });
+    for (id, sent) in [
+        ("t-1", json!("1700000000")),
+        ("t-2", long),
+        ("t-3", json!([])),
+    ] {
+        let mut payload = upsert_payload(id, "hi");
+        payload["data"]["messageTimestamp"] = sent;
+        let (status, body) =
+            post_webhook(&fixture.app, &fixture.instance_a_id, &headers, &payload).await;
+        assert_eq!(status, StatusCode::OK, "{id}: {body}");
+        assert_eq!(body["inserted"], 1, "{id}");
+    }
+}
