@@ -264,7 +264,13 @@ ROWS = [
 
 
 def main():
-    node, rust = measure(Evolution()), measure(Rust())
+    out = Path(__file__).resolve().parent
+    if "--quick" in sys.argv:
+        # While tuning: compare with the last recorded Evolution API run, record nothing.
+        node = json.loads((out / "results.json").read_text())["evolution_api"]
+    else:
+        node = measure(Evolution())
+    rust = measure(Rust())
     lines = [
         "# evolution-rust vs Evolution API 2.3.7", "",
         f"{time.strftime('%Y-%m-%d', time.gmtime())}, {CLIENTS} clients, {MESSAGES} messages and {READS} reads "
@@ -286,7 +292,9 @@ def main():
         "- Memory is the API plus Postgres (unshared and shared memory, no file cache) against one process's RSS.",
         "- Evolution API carries more features in its image; size compares what you must deploy.", "",
     ]
-    out = Path(__file__).resolve().parent
+    if "--quick" in sys.argv:
+        print("\n".join(lines[4 : 6 + len(ROWS)]))
+        return
     (out / "results.md").write_text("\n".join(lines))
     (out / "results.json").write_text(json.dumps({"evolution_api": node, "evolution_rust": rust}, indent=2) + "\n")
     print("\n".join(lines))

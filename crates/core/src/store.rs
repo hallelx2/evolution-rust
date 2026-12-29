@@ -9,7 +9,7 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::auth::{generate_token, hash_token, hash_token_bytes};
-use crate::coalesce::{apply_audit, apply_inbound, spawn_writer, WriteOp, WRITE_QUEUE_CAPACITY};
+use crate::coalesce::{spawn_writer, WriteOp, WRITE_QUEUE_CAPACITY};
 use crate::db::{migrate_if_needed, open_reader, open_writer};
 use crate::error::{CoreError, Result};
 use crate::ids::{
@@ -116,12 +116,6 @@ impl Store {
         &self,
         incoming: NewInboundMessage,
     ) -> Result<InsertInboundResult> {
-        if self.write_tx.capacity() == WRITE_QUEUE_CAPACITY {
-            let mut conn = self.writer.acquire().await?;
-            let result = apply_inbound(&mut conn, incoming).await?;
-            remember_inbound(&self.inbound_dedup, &result.message);
-            return Ok(result);
-        }
         self.enqueue_write(|reply| WriteOp::Inbound { incoming, reply })
             .await
     }
@@ -778,11 +772,6 @@ impl Store {
             created_at: Utc::now(),
         };
         let details_json = serde_json::to_string(&entry.details).unwrap_or_else(|_| "{}".into());
-        if self.write_tx.capacity() == WRITE_QUEUE_CAPACITY {
-            let mut conn = self.writer.acquire().await?;
-            apply_audit(&mut conn, &entry, &details_json).await?;
-            return Ok(entry);
-        }
         self.enqueue_write(|reply| WriteOp::Audit {
             entry: entry.clone(),
             details_json,

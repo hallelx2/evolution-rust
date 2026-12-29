@@ -13,6 +13,9 @@ use std::sync::Arc;
 pub(crate) const WRITE_QUEUE_CAPACITY: usize = 1024;
 const WRITE_BATCH_MAX: usize = 256;
 
+#[cfg(test)]
+pub(crate) static COMMITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 pub(crate) enum WriteOp {
     Inbound {
         incoming: NewInboundMessage,
@@ -65,17 +68,22 @@ async fn commit_batch(
     writer: &SqlitePool,
     batch: Vec<WriteOp>,
 ) {
-    match apply_batch(writer, &batch).await {
-        Ok(replies) => {
-            for (op, reply) in batch.into_iter().zip(replies) {
-                finish_ok(inbound_dedup, op, reply);
-            }
+    if let Ok(replies) = apply_batch(writer, &batch).await {
+        for (op, reply) in batch.into_iter().zip(replies) {
+            finish_ok(inbound_dedup, op, reply);
         }
-        Err(err) => {
-            let message = err.to_string();
-            for op in batch {
-                finish_err(op, &message);
+        return;
+    }
+    // Nothing from the batch was kept. Retry one by one so that a bad write
+    // fails only its own caller.
+    for op in batch {
+        match apply_batch(writer, std::slice::from_ref(&op)).await {
+            Ok(mut replies) => {
+                if let Some(reply) = replies.pop() {
+                    finish_ok(inbound_dedup, op, reply);
+                }
             }
+            Err(err) => finish_err(op, &err.to_string()),
         }
     }
 }
@@ -149,8 +157,13 @@ async fn apply_batch(writer: &SqlitePool, batch: &[WriteOp]) -> Result<Vec<Batch
 
     match apply_result {
         Ok(()) => {
+            #[cfg(test)]
+            COMMITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if use_txn {
-                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                if let Err(err) = sqlx::query("COMMIT").execute(&mut *conn).await {
+                    let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                    return Err(err.into());
+                }
             }
             Ok(replies)
         }
@@ -163,7 +176,7 @@ async fn apply_batch(writer: &SqlitePool, batch: &[WriteOp]) -> Result<Vec<Batch
     }
 }
 
-pub(crate) async fn apply_inbound(
+async fn apply_inbound(
     conn: &mut sqlx::sqlite::SqliteConnection,
     incoming: NewInboundMessage,
 ) -> Result<InsertInboundResult> {
@@ -245,7 +258,7 @@ pub(crate) async fn apply_inbound(
     })
 }
 
-pub(crate) async fn apply_audit(
+async fn apply_audit(
     conn: &mut sqlx::sqlite::SqliteConnection,
     entry: &AuditLog,
     details_json: &str,
@@ -334,6 +347,57 @@ mod tests {
             assert!(result.inserted);
         }
         assert_eq!(store.count_inbound_messages().await.unwrap(), 64);
+    }
+
+    #[tokio::test]
+    async fn concurrent_writes_share_commits() {
+        let folder = std::env::temp_dir().join(format!("evo-batch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let url = format!("sqlite:{}/t.db?mode=rwc", folder.display());
+        let store = Store::connect(&url).await.unwrap();
+        let org = store.insert_organization("Org").await.unwrap();
+        let tenant = store.insert_tenant(org.id, "Tenant").await.unwrap();
+        let instance = store
+            .insert_instance(org.id, tenant.id, "Line", "line-a")
+            .await
+            .unwrap();
+        // Hold the only writer so that every write has to queue behind it.
+        let held = store.pool().acquire().await.unwrap();
+        let before = crate::coalesce::COMMITS.load(std::sync::atomic::Ordering::SeqCst);
+        let mut tasks = tokio::task::JoinSet::new();
+        for i in 0..100 {
+            let store = store.clone();
+            let message = inbound(instance.clone(), &format!("m-{i}"));
+            tasks.spawn(async move { store.insert_inbound_message(message).await.unwrap() });
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        drop(held);
+        while let Some(done) = tasks.join_next().await {
+            assert!(done.unwrap().inserted);
+        }
+        let commits = crate::coalesce::COMMITS.load(std::sync::atomic::Ordering::SeqCst) - before;
+        assert_eq!(store.count_inbound_messages().await.unwrap(), 100);
+        // Other tests share the counter, so allow for a few of theirs.
+        assert!(commits < 50, "100 writes took {commits} commits");
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[tokio::test]
+    async fn bad_write_fails_only_its_own_caller() {
+        let (store, instance, _) = seed_store().await;
+        let held = store.pool().acquire().await.unwrap();
+        let good = store.insert_inbound_message(inbound(instance.clone(), "good-1"));
+        let bad = store.coalesce_inject_failure();
+        let also = store.insert_inbound_message(inbound(instance, "good-2"));
+        let release = async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            drop(held);
+        };
+        let (good, bad, also, ()) = tokio::join!(good, bad, also, release);
+        assert!(good.unwrap().inserted);
+        assert!(bad.is_err());
+        assert!(also.unwrap().inserted);
+        assert_eq!(store.count_inbound_messages().await.unwrap(), 2);
     }
 
     #[tokio::test]

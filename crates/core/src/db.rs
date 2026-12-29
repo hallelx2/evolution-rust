@@ -2,7 +2,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use sqlx::SqlitePool;
+use sqlx::{ConnectOptions, SqlitePool};
 
 use crate::error::{CoreError, Result};
 
@@ -13,16 +13,29 @@ pub(crate) fn is_memory_url(database_url: &str) -> bool {
     database_url.contains(":memory:") || database_url.contains("mode=memory")
 }
 
+/// `DATABASE_SYNCHRONOUS=normal` (default) survives a process crash but can lose
+/// the last moments in a power cut; `full` survives both.
+fn synchronous() -> Result<SqliteSynchronous> {
+    match std::env::var("DATABASE_SYNCHRONOUS").as_deref() {
+        Err(_) | Ok("" | "normal") => Ok(SqliteSynchronous::Normal),
+        Ok("full") => Ok(SqliteSynchronous::Full),
+        Ok(other) => Err(CoreError::Invalid(format!(
+            "DATABASE_SYNCHRONOUS must be normal or full, not `{other}`"
+        ))),
+    }
+}
+
 fn base_options(database_url: &str, memory: bool) -> Result<SqliteConnectOptions> {
     let mut options = SqliteConnectOptions::from_str(database_url)
         .map_err(CoreError::Database)?
         .create_if_missing(true)
         .foreign_keys(true)
         .busy_timeout(Duration::from_secs(5))
-        .synchronous(SqliteSynchronous::Normal)
+        .synchronous(synchronous()?)
         .pragma("cache_size", "-8000")
         .pragma("temp_store", "MEMORY")
-        .pragma("wal_autocheckpoint", "1000");
+        .pragma("wal_autocheckpoint", "1000")
+        .disable_statement_logging();
     if !memory {
         options = options
             .journal_mode(SqliteJournalMode::Wal)
