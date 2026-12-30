@@ -2074,6 +2074,11 @@ function SafetyView({ tenantScope }: { tenantScope: string }) {
         lot, so a warm-up is worth turning on for a new one: 15 messages a day for 3 days, 40 until
         day 7, 80 until day 14, then only your daily limit. A day starts at 00:00 UTC.
       </p>
+      <datalist id="time-zones">
+        {["UTC", ...Intl.supportedValuesOf("timeZone")].map((zone) => (
+          <option key={zone} value={zone} />
+        ))}
+      </datalist>
       <div className="space-y-3">
         {rows.map((row) => {
           const limit = limits[row.instance.id];
@@ -2109,6 +2114,7 @@ function SafetyView({ tenantScope }: { tenantScope: string }) {
               ) : null}
               {limit ? (
                 <QuietEditor
+                  key={`${limit.quiet_hours_start}-${limit.quiet_hours_end}-${limit.timezone}`}
                   limit={limit}
                   onSave={(body) => api.patchRateLimits(row.instance.id, body).then(reload)}
                 />
@@ -2774,44 +2780,83 @@ function QuietEditor({
 }: {
   limit: RateLimit;
   onSave: (body: {
-    quiet_hours_start?: number;
-    quiet_hours_end?: number;
-    timezone?: string;
-  }) => void;
+    quiet_hours_start: number | null;
+    quiet_hours_end: number | null;
+    timezone: string;
+  }) => Promise<void>;
 }) {
-  const [start, setStart] = useState(String(limit.quiet_hours_start ?? 22));
-  const [end, setEnd] = useState(String(limit.quiet_hours_end ?? 7));
-  const [tz, setTz] = useState(limit.timezone ?? "Africa/Lagos");
+  const [start, setStart] = useState(String(limit.quiet_hours_start ?? ""));
+  const [end, setEnd] = useState(String(limit.quiet_hours_end ?? ""));
+  const [tz, setTz] = useState(limit.timezone);
+  const [error, setError] = useState<string | null>(null);
+  const on =
+    limit.quiet_hours_start !== null &&
+    limit.quiet_hours_end !== null &&
+    limit.quiet_hours_start !== limit.quiet_hours_end;
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    const [from, until] = [start.trim(), end.trim()];
+    const hour = /^([01]?\d|2[0-3])$/;
+    if ((from || until) && !(hour.test(from) && hour.test(until) && Number(from) !== Number(until))) {
+      setError("Use two different hours from 0 to 23, or leave both empty to turn quiet hours off.");
+      return;
+    }
+    setError(null);
+    try {
+      await onSave({
+        quiet_hours_start: from ? Number(from) : null,
+        quiet_hours_end: until ? Number(until) : null,
+        timezone: tz.trim(),
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to save quiet hours");
+    }
+  }
+
   return (
-    <div className="mt-3 flex flex-wrap gap-2">
-      <input
-        value={start}
-        onChange={(event) => setStart(event.target.value)}
-        className="input w-16 border border-[var(--line)] bg-[var(--bg)] px-2 py-1 text-xs"
-      />
-      <input
-        value={end}
-        onChange={(event) => setEnd(event.target.value)}
-        className="input w-16 border border-[var(--line)] bg-[var(--bg)] px-2 py-1 text-xs"
-      />
-      <input
-        value={tz}
-        onChange={(event) => setTz(event.target.value)}
-        className="input border border-[var(--line)] bg-[var(--bg)] px-2 py-1 text-xs"
-      />
-      <Tiny
-        onClick={() =>
-          onSave({
-            quiet_hours_start: Number(start),
-            quiet_hours_end: Number(end),
-            timezone: tz,
-          })
-        }
-      >
+    <form onSubmit={submit} className="mt-3 flex flex-wrap items-center gap-3">
+      <label className="flex items-center gap-2 text-xs text-[var(--text-2)]">
+        Quiet from
+        <input
+          value={start}
+          onChange={(event) => setStart(event.target.value)}
+          inputMode="numeric"
+          placeholder="Off"
+          className="input w-16 border border-[var(--line)] bg-[var(--bg)] px-2 py-1 text-xs"
+        />
+      </label>
+      <label className="flex items-center gap-2 text-xs text-[var(--text-2)]">
+        until
+        <input
+          value={end}
+          onChange={(event) => setEnd(event.target.value)}
+          inputMode="numeric"
+          placeholder="Off"
+          className="input w-16 border border-[var(--line)] bg-[var(--bg)] px-2 py-1 text-xs"
+        />
+      </label>
+      <label className="flex items-center gap-2 text-xs text-[var(--text-2)]">
+        Time zone
+        <input
+          value={tz}
+          onChange={(event) => setTz(event.target.value)}
+          list="time-zones"
+          className="input border border-[var(--line)] bg-[var(--bg)] px-2 py-1 text-xs"
+        />
+      </label>
+      <button type="submit" className="btn border border-[var(--line)] px-2 py-1 text-xs">
         Save quiet hours
-      </Tiny>
-      <span className="text-xs text-[var(--text-3)]">Local {tz} · stored with UTC worker clock</span>
-    </div>
+      </button>
+      <span className="text-xs text-[var(--text-3)]">
+        Now: {on ? `${limit.quiet_hours_start}:00 to ${limit.quiet_hours_end}:00` : "off"}
+      </span>
+      {error ? (
+        <p role="alert" className="w-full text-xs text-[var(--red)]">
+          {error}
+        </p>
+      ) : null}
+    </form>
   );
 }
 

@@ -312,6 +312,38 @@ async fn kill_switch_and_rate_limit_patch_respect_scope() {
 }
 
 #[tokio::test]
+async fn quiet_hours_can_be_turned_off_and_are_never_half_set() {
+    let fixture = seed().await;
+    let path = format!("/api/instances/{}/rate-limits", fixture.instance_a_id);
+    let window = json!({ "quiet_hours_start": 22, "quiet_hours_end": 7 });
+    for method in ["PATCH", "POST"] {
+        let send = |body| request(&fixture.app, method, &path, &fixture.tenant_a, Some(body));
+        let (status, set) = send(window.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{set}");
+        assert_eq!(set["quiet_hours_start"], 22);
+
+        for wrong in [
+            json!({ "quiet_hours_start": null }),
+            json!({ "quiet_hours_end": 24 }),
+            json!({ "quiet_hours_end": 22 }),
+        ] {
+            let (status, body) = send(wrong).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        }
+        // Another setting leaves them alone.
+        let (_, kept) = send(json!({ "daily_cap": 40 })).await;
+        assert_eq!(kept["quiet_hours_start"], 22);
+        assert_eq!(kept["quiet_hours_end"], 7);
+
+        let off = json!({ "quiet_hours_start": null, "quiet_hours_end": null });
+        let (status, cleared) = send(off).await;
+        assert_eq!(status, StatusCode::OK, "{cleared}");
+        assert!(cleared["quiet_hours_start"].is_null(), "{cleared}");
+        assert!(cleared["quiet_hours_end"].is_null(), "{cleared}");
+    }
+}
+
+#[tokio::test]
 async fn instance_agent_scope_and_token_revoke_invalidate_cache() {
     let fixture = seed().await;
     let (status, issued) = request(

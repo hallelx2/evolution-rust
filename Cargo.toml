@@ -15,6 +15,7 @@ async-trait = "0.1"
 base64 = "0.22"
 axum = "0.8"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+chrono-tz = { version = "0.10", default-features = false }
 evolution-core = { path = "crates/core" }
 hex = "0.4"
 hmac = "0.12"

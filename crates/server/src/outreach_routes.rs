@@ -151,8 +151,10 @@ pub struct ConfigureRateLimitInput {
     pub daily_cap: Option<Option<i64>>,
     pub min_recipient_cooldown_secs: Option<i64>,
     pub max_unreplied_outbound: Option<i64>,
-    pub quiet_hours_start: Option<i64>,
-    pub quiet_hours_end: Option<i64>,
+    #[serde(default, deserialize_with = "crate::fleet::null_is_a_value")]
+    pub quiet_hours_start: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "crate::fleet::null_is_a_value")]
+    pub quiet_hours_end: Option<Option<i64>>,
     pub jitter_ms_min: Option<i64>,
     pub jitter_ms_max: Option<i64>,
     #[serde(default, deserialize_with = "crate::fleet::null_is_a_value")]
@@ -701,11 +703,14 @@ async fn configure_rate_limit_route(
         max_unreplied_outbound: body
             .max_unreplied_outbound
             .unwrap_or(current.max_unreplied_outbound),
-        quiet_hours_start: body.quiet_hours_start.or(current.quiet_hours_start),
-        quiet_hours_end: body.quiet_hours_end.or(current.quiet_hours_end),
+        quiet_hours_start: body.quiet_hours_start.unwrap_or(current.quiet_hours_start),
+        quiet_hours_end: body.quiet_hours_end.unwrap_or(current.quiet_hours_end),
         jitter_ms_min: body.jitter_ms_min.unwrap_or(current.jitter_ms_min),
         jitter_ms_max: body.jitter_ms_max.unwrap_or(current.jitter_ms_max),
     };
+    if body.quiet_hours_start.is_some() || body.quiet_hours_end.is_some() {
+        evolution_core::check_quiet_hours(defaults.quiet_hours_start, defaults.quiet_hours_end)?;
+    }
     let updated = state
         .store
         .configure_instance_rate_limit(
@@ -725,7 +730,9 @@ async fn configure_rate_limit_route(
             "daily_cap": updated.daily_cap,
             "warmup_started_at": updated.warmup_started_at,
             "min_recipient_cooldown_secs": updated.min_recipient_cooldown_secs,
-            "max_unreplied_outbound": updated.max_unreplied_outbound
+            "max_unreplied_outbound": updated.max_unreplied_outbound,
+            "quiet_hours_start": updated.quiet_hours_start,
+            "quiet_hours_end": updated.quiet_hours_end
         }),
     )
     .await?;
