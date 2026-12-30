@@ -1,6 +1,6 @@
 //! Outreach campaign state machine, job idempotency, and anti-ban rate limits.
 
-use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
+use chrono::{DateTime, Datelike, Duration, Offset, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 
@@ -290,8 +290,26 @@ pub fn in_quiet_hours_tz(
     }
 }
 
+/// Quiet hours are both hours of a window, or neither.
+pub fn check_quiet_hours(start: Option<i64>, end: Option<i64>) -> Result<()> {
+    let valid = match (start, end) {
+        (None, None) => true,
+        (Some(start), Some(end)) => {
+            (0..=23).contains(&start) && (0..=23).contains(&end) && start != end
+        }
+        _ => false,
+    };
+    if valid {
+        return Ok(());
+    }
+    Err(CoreError::Invalid(
+        "quiet hours need a start and an end, different hours from 0 to 23, or null for both to turn them off"
+            .into(),
+    ))
+}
+
 /// Resolve a timezone label to a UTC offset in minutes.
-/// Accepts `UTC`, `UTC+1`, `UTC-05:30`, and common IANA names such as `Africa/Lagos`.
+/// Accepts `UTC`, `UTC+1`, `UTC-05:30`, and IANA names such as `Africa/Lagos`.
 pub fn timezone_offset_minutes(timezone: &str, now: DateTime<Utc>) -> i32 {
     let raw = timezone.trim();
     if raw.is_empty() || raw.eq_ignore_ascii_case("utc") || raw.eq_ignore_ascii_case("gmt") {
@@ -300,7 +318,9 @@ pub fn timezone_offset_minutes(timezone: &str, now: DateTime<Utc>) -> i32 {
     if let Some(offset) = parse_utc_offset(raw) {
         return offset;
     }
-    named_timezone_offset_minutes(raw, now).unwrap_or(0)
+    named_timezone(raw).map_or(0, |zone| {
+        now.with_timezone(&zone).offset().fix().local_minus_utc() / 60
+    })
 }
 
 pub fn local_hour(now: DateTime<Utc>, timezone: &str) -> i64 {
@@ -345,36 +365,19 @@ fn parse_offset_body(raw: &str) -> Option<i32> {
     }
 }
 
-fn named_timezone_offset_minutes(name: &str, now: DateTime<Utc>) -> Option<i32> {
-    let month = now.month();
-    match name {
-        "Africa/Lagos" | "Africa/Bangui" | "Africa/Kinshasa" | "WAT" => Some(60),
-        "Africa/Accra" | "Africa/Abidjan" | "Africa/Dakar" => Some(0),
-        "Africa/Nairobi" | "Africa/Addis_Ababa" | "EAT" => Some(180),
-        "Africa/Johannesburg" | "Africa/Harare" | "CAT" => Some(120),
-        "Europe/London" | "Europe/Dublin" => Some(if (3..=10).contains(&month) { 60 } else { 0 }),
-        "Europe/Paris" | "Europe/Berlin" | "CET" => {
-            Some(if (3..=10).contains(&month) { 120 } else { 60 })
-        }
-        "America/New_York" | "EST" => Some(if (3..=10).contains(&month) {
-            -240
-        } else {
-            -300
-        }),
-        "America/Chicago" => Some(if (3..=10).contains(&month) {
-            -300
-        } else {
-            -360
-        }),
-        "America/Los_Angeles" | "PST" => Some(if (3..=10).contains(&month) {
-            -420
-        } else {
-            -480
-        }),
-        "Asia/Dubai" => Some(240),
-        "Asia/Kolkata" | "Asia/Calcutta" => Some(330),
-        _ => None,
-    }
+/// Zone names come from the IANA database. The short names are kept because
+/// earlier versions accepted them, each meaning a place and its summer time.
+fn named_timezone(name: &str) -> Option<chrono_tz::Tz> {
+    let name = match name {
+        "WAT" => "Africa/Lagos",
+        "EAT" => "Africa/Nairobi",
+        "CAT" => "Africa/Harare",
+        "CET" => "Europe/Paris",
+        "EST" => "America/New_York",
+        "PST" => "America/Los_Angeles",
+        other => other,
+    };
+    name.parse().ok()
 }
 
 pub fn normalize_timezone(raw: &str) -> Result<String> {
@@ -388,7 +391,7 @@ pub fn normalize_timezone(raw: &str) -> Result<String> {
     if parse_utc_offset(trimmed).is_some() {
         return Ok(trimmed.to_ascii_uppercase().replace("GMT", "UTC"));
     }
-    if named_timezone_offset_minutes(trimmed, Utc::now()).is_some() {
+    if named_timezone(trimmed).is_some() {
         return Ok(trimmed.to_string());
     }
     Err(CoreError::Invalid(format!(
@@ -1633,21 +1636,26 @@ impl Store {
         self.get_instance_rate_limit(instance_id).await
     }
 
-    /// Changes the settings that are given. For the daily limit and the warm-up,
-    /// `Some(None)` removes it.
+    /// Changes the settings that are given. `Some(None)` removes one.
     pub async fn patch_instance_rate_limits(
         &self,
         instance_id: InstanceId,
         daily_cap: Option<Option<i64>>,
         warmup_started_at: Option<Option<DateTime<Utc>>>,
-        quiet_hours_start: Option<i64>,
-        quiet_hours_end: Option<i64>,
+        quiet_hours_start: Option<Option<i64>>,
+        quiet_hours_end: Option<Option<i64>>,
         timezone: Option<&str>,
     ) -> Result<InstanceRateLimit> {
         let current = self.get_instance_rate_limit(instance_id).await?;
         let daily_cap = daily_cap.unwrap_or(current.daily_cap);
         check_daily_cap(daily_cap)?;
         let warmup = warmup_started_at.unwrap_or(current.warmup_started_at);
+        let quiet_changed = quiet_hours_start.is_some() || quiet_hours_end.is_some();
+        let quiet_start = quiet_hours_start.unwrap_or(current.quiet_hours_start);
+        let quiet_end = quiet_hours_end.unwrap_or(current.quiet_hours_end);
+        if quiet_changed {
+            check_quiet_hours(quiet_start, quiet_end)?;
+        }
         let timezone = match timezone {
             Some(raw) => normalize_timezone(raw)?,
             None => current.timezone.clone(),
@@ -1660,8 +1668,8 @@ impl Store {
         )
         .bind(daily_cap)
         .bind(warmup.map(|at| at.to_rfc3339()))
-        .bind(quiet_hours_start.or(current.quiet_hours_start))
-        .bind(quiet_hours_end.or(current.quiet_hours_end))
+        .bind(quiet_start)
+        .bind(quiet_end)
         .bind(&timezone)
         .bind(Utc::now().to_rfc3339())
         .bind(instance_id.to_string())
@@ -2050,6 +2058,52 @@ mod tests {
         assert!(!in_quiet_hours(noon, Some(22), Some(7)));
         assert!(in_quiet_hours(night, Some(22), Some(7)));
         assert!(!in_quiet_hours(noon, None, None));
+    }
+
+    #[test]
+    fn named_zones_follow_the_real_clock_changes() {
+        let offset = |zone: &str, month, day, hour, minute| {
+            let at = Utc
+                .with_ymd_and_hms(2026, month, day, hour, minute, 0)
+                .unwrap();
+            timezone_offset_minutes(zone, at)
+        };
+        // The minute before each change, and the change itself.
+        assert_eq!(offset("America/New_York", 3, 8, 6, 59), -300);
+        assert_eq!(offset("America/New_York", 3, 8, 7, 0), -240);
+        assert_eq!(offset("America/New_York", 11, 1, 5, 59), -240);
+        assert_eq!(offset("America/New_York", 11, 1, 6, 0), -300);
+        assert_eq!(offset("Europe/London", 3, 29, 0, 59), 0);
+        assert_eq!(offset("Europe/London", 3, 29, 1, 0), 60);
+        assert_eq!(offset("Europe/London", 10, 25, 0, 59), 60);
+        assert_eq!(offset("Europe/London", 10, 25, 1, 0), 0);
+        // South of the equator, and a zone that is not a whole hour.
+        assert_eq!(offset("Australia/Sydney", 1, 1, 0, 0), 660);
+        assert_eq!(offset("Asia/Kathmandu", 1, 1, 0, 0), 345);
+    }
+
+    #[test]
+    fn timezones_saved_before_still_mean_the_same_place() {
+        let january = Utc.with_ymd_and_hms(2026, 1, 15, 12, 0, 0).unwrap();
+        let july = Utc.with_ymd_and_hms(2026, 7, 15, 12, 0, 0).unwrap();
+        for (label, winter, summer) in [
+            ("UTC", 0, 0),
+            ("UTC+1", 60, 60),
+            ("UTC-05:30", -330, -330),
+            ("WAT", 60, 60),
+            ("EAT", 180, 180),
+            ("CAT", 120, 120),
+            ("CET", 60, 120),
+            ("EST", -300, -240),
+            ("PST", -480, -420),
+            ("Africa/Lagos", 60, 60),
+            ("Asia/Calcutta", 330, 330),
+        ] {
+            assert_eq!(normalize_timezone(label).unwrap(), label);
+            assert_eq!(timezone_offset_minutes(label, january), winter, "{label}");
+            assert_eq!(timezone_offset_minutes(label, july), summer, "{label}");
+        }
+        assert!(normalize_timezone("Mars/Olympus").is_err());
     }
 
     #[tokio::test]

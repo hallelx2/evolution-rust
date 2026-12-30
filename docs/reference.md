@@ -169,9 +169,10 @@ While warm-up is on, the tiers shown in the UI come from `warmup_day` / `warmup_
 | T4 | day 15+ | configured `daily_cap`, or no limit |
 
 The start date is day 1. Quiet hours accept hours `0..=23` in the instance
-timezone. Supported timezone labels include `UTC`, `GMT`, `UTC+1`,
-`UTC-05:30`, and named zones such as `Africa/Lagos`, `Europe/London`,
-`America/New_York`, and `Asia/Kolkata` (see `normalize_timezone`).
+timezone, and are off until both are set. Send `null` for both to turn them off.
+A timezone is any IANA name, such as `Africa/Lagos` or `America/New_York`, or an
+offset such as `UTC`, `UTC+1` or `UTC-05:30`. Named zones follow their own
+clock changes.
 
 ### Scoped auth and security
 

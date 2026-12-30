@@ -423,8 +423,10 @@ pub(crate) struct PatchRateLimitBody {
     daily_cap: Option<Option<i64>>,
     #[serde(default, deserialize_with = "null_is_a_value")]
     warmup_started_at: Option<Option<chrono::DateTime<Utc>>>,
-    quiet_hours_start: Option<i64>,
-    quiet_hours_end: Option<i64>,
+    #[serde(default, deserialize_with = "null_is_a_value")]
+    quiet_hours_start: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "null_is_a_value")]
+    quiet_hours_end: Option<Option<i64>>,
     timezone: Option<String>,
 }
 

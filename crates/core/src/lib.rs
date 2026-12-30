@@ -46,10 +46,10 @@ pub use models::{
     ScopeKind, ScopedToken, StagedSend, StagedSendStatus, Tenant, TokenMetadata, WhatsAppInstance,
 };
 pub use outreach::{
-    idempotency_key, in_quiet_hours, in_quiet_hours_tz, local_hour, normalize_timezone,
-    timezone_offset_minutes, warmup_daily_cap, warmup_day, Campaign, CampaignRecipient,
-    CampaignStatus, CampaignStep, InstanceRateLimit, OutboundJob, OutboundJobStatus,
-    RateLimitDefaults, RecipientSuppression, SendBlock,
+    check_quiet_hours, idempotency_key, in_quiet_hours, in_quiet_hours_tz, local_hour,
+    normalize_timezone, timezone_offset_minutes, warmup_daily_cap, warmup_day, Campaign,
+    CampaignRecipient, CampaignStatus, CampaignStep, InstanceRateLimit, OutboundJob,
+    OutboundJobStatus, RateLimitDefaults, RecipientSuppression, SendBlock,
 };
 pub use page::Page;
 pub use store::Store;

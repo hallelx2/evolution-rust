@@ -95,7 +95,7 @@ export type RateLimit = {
   paused: boolean;
   quiet_hours_start: number | null;
   quiet_hours_end: number | null;
-  timezone?: string;
+  timezone: string;
   max_unreplied_outbound: number;
 };
 export type FleetRow = {
@@ -315,8 +315,8 @@ export const api = {
     body: {
       daily_cap?: number | null;
       warmup_started_at?: string | null;
-      quiet_hours_start?: number;
-      quiet_hours_end?: number;
+      quiet_hours_start?: number | null;
+      quiet_hours_end?: number | null;
       timezone?: string;
     },
   ) =>
