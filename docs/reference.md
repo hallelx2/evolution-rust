@@ -704,7 +704,7 @@ curl -sS -X POST http://127.0.0.1:8080/api/instances/$INSTANCE/actions \
 ```
 
 A paused number, a tripped breaker, an opted-out contact or a used-up daily limit
-refuses a direct send with `409`, over REST and MCP. The limit leaves reactions and
+refuses a direct send: `409` over REST, a tool result with `isError: true` over MCP. The limit leaves reactions and
 edits alone. Deleting a message still works.
 An opt-out holds however the number is written (`+234 801…`, `234801…`,
 `234801…@s.whatsapp.net`).

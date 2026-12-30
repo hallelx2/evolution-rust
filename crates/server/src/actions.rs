@@ -75,9 +75,14 @@ pub(crate) async fn send_counted<T>(
     let now = Utc::now();
     if Store::effective_daily_cap(&limit, now).is_none() {
         // Nothing to hold a place in, so do not make the send wait for one.
-        let sent = send.await?;
-        store.count_unlimited_send(instance.id, Utc::now()).await;
-        return Ok(sent);
+        let sent = send.await;
+        if sent
+            .as_ref()
+            .map_or_else(EngineError::may_have_sent, |_| true)
+        {
+            store.count_unlimited_send(instance.id, Utc::now()).await;
+        }
+        return Ok(sent?);
     }
     if !store.try_consume_daily_send(instance.id, now).await? {
         // It may have been paused since the first check.
@@ -281,4 +286,44 @@ async fn groups_route(
 ) -> ApiResult<Json<Vec<Group>>> {
     let instance = resolve_instance(&state, &auth, &instance_id).await?;
     Ok(Json(state.engine.list_groups(&instance.engine_name).await?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use evolution_core::MockEngine;
+
+    #[tokio::test]
+    async fn a_send_that_may_have_left_is_counted_even_if_paused_meanwhile() {
+        let store = Store::connect_memory().await.unwrap();
+        let org = store.insert_organization("Org").await.unwrap();
+        let tenant = store.insert_tenant(org.id, "Tenant").await.unwrap();
+        let line = store.insert_instance(org.id, tenant.id, "Line", "line");
+        let line = line.await.unwrap();
+        let state = AppState::with_mock(store.clone(), MockEngine::new());
+        for cap in [None, Some(9)] {
+            let defaults = RateLimitDefaults {
+                daily_cap: cap,
+                ..RateLimitDefaults::default()
+            };
+            let made = store.ensure_instance_rate_limit(&line, &defaults).await;
+            made.unwrap();
+            let set = store.configure_instance_rate_limit(line.id, &defaults, None);
+            let before = set.await.unwrap().sent_count;
+            let unconfirmed = async {
+                let paused = store.pause_instance_sending(line.id, "stop").await;
+                paused.unwrap();
+                Err::<(), _>(EngineError::Unconfirmed("no answer".into()))
+            };
+            let sent = send_counted(&state, &line, "2348010000001", unconfirmed).await;
+            assert_eq!(sent.unwrap_err().status, StatusCode::BAD_GATEWAY);
+            // Goes through the same queue, so the count before it has landed.
+            store.count_unlimited_send(line.id, Utc::now()).await;
+            let refused = store.try_consume_daily_send(line.id, Utc::now()).await;
+            assert!(!refused.unwrap(), "paused");
+            let limit = store.get_instance_rate_limit(line.id).await.unwrap();
+            assert_eq!(limit.sent_count, before + 2, "limit {cap:?}");
+            store.resume_instance_sending(line.id).await.unwrap();
+        }
+    }
 }

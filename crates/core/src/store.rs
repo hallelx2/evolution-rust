@@ -132,7 +132,7 @@ impl Store {
         let (reply, _) = oneshot::channel();
         let op = WriteOp::CountSend {
             instance_id,
-            cap: None,
+            already_sent: true,
             now,
             reply,
         };
@@ -144,12 +144,11 @@ impl Store {
     pub(crate) async fn enqueue_count_send(
         &self,
         instance_id: InstanceId,
-        cap: Option<i64>,
         now: DateTime<Utc>,
     ) -> Result<bool> {
         self.enqueue_write(|reply| WriteOp::CountSend {
             instance_id,
-            cap,
+            already_sent: false,
             now,
             reply,
         })

@@ -1494,9 +1494,7 @@ impl Store {
         instance_id: InstanceId,
         now: DateTime<Utc>,
     ) -> Result<bool> {
-        let limit = self.get_instance_rate_limit(instance_id).await?;
-        let cap = Self::effective_daily_cap(&limit, now);
-        self.enqueue_count_send(instance_id, cap, now).await
+        self.enqueue_count_send(instance_id, now).await
     }
 
     pub async fn record_send_success(&self, instance_id: InstanceId) -> Result<InstanceRateLimit> {
