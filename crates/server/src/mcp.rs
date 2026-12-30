@@ -1,5 +1,7 @@
 //! Stateless MCP `2026-07-28` JSON-RPC over HTTP POST at `/mcp`.
 
+use std::collections::HashSet;
+
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -7,8 +9,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use evolution_core::{
-    AuthContext, CalendarSlotId, CampaignId, CoreError, InstanceId, MessageKey, Outgoing, Presence,
-    SendTextRequest, StagedSendStatus, TenantId,
+    AuthContext, CalendarSlotId, CampaignId, CoreError, InboundFilter, InstanceId, Message,
+    MessageKey, Outgoing, Presence, SendTextRequest, StagedSendStatus, TenantId,
 };
 use serde_json::{json, Map, Value};
 
@@ -771,11 +773,40 @@ async fn tool_search_messages(
     arguments: &Value,
 ) -> Result<Value, RpcFail> {
     let instance = resolve_owned_instance(state, auth, arguments).await?;
-    let query = required_str(arguments, "query")?.to_ascii_lowercase();
+    let query = required_str(arguments, "query")?.trim();
     if query.is_empty() {
         return Ok(tool_err("query is required"));
     }
     let chat_filter = arguments.get("chat_id").and_then(Value::as_str);
+    // The engine forgets on a restart, the store does not, and only the engine
+    // knows what was sent from here.
+    let stored = state
+        .store
+        .list_inbound_messages(
+            auth.scope,
+            &InboundFilter {
+                instance_id: Some(instance.id),
+                chat_id: chat_filter.map(str::to_string),
+                search: Some(query.to_string()),
+                ..InboundFilter::default()
+            },
+        )
+        .await;
+    let stored = match stored {
+        Ok(stored) => stored,
+        Err(err) => return core_to_tool(err),
+    };
+    let mut hits: Vec<Message> = stored
+        .into_iter()
+        .map(|message| Message {
+            id: message.provider_message_id,
+            chat_id: message.chat_id,
+            from_me: message.from_me,
+            text: message.text,
+            timestamp: message.message_timestamp,
+        })
+        .collect();
+    let known: HashSet<String> = hits.iter().map(|hit| hit.id.clone()).collect();
     let chats = if let Some(chat_id) = chat_filter {
         vec![chat_id.to_string()]
     } else {
@@ -784,7 +815,7 @@ async fn tool_search_messages(
             Err(err) => return Ok(tool_err(format!("engine error: {err}"))),
         }
     };
-    let mut hits = Vec::new();
+    let query = query.to_ascii_lowercase();
     for chat_id in chats {
         let messages = match state
             .engine
@@ -794,13 +825,12 @@ async fn tool_search_messages(
             Ok(messages) => messages,
             Err(err) => return Ok(tool_err(format!("engine error: {err}"))),
         };
-        for message in messages {
-            let text = message.text.clone().unwrap_or_default();
-            if text.to_ascii_lowercase().contains(&query) {
-                hits.push(message);
-            }
-        }
+        hits.extend(messages.into_iter().filter(|message| {
+            let text = message.text.as_deref().unwrap_or_default();
+            !known.contains(&message.id) && text.to_ascii_lowercase().contains(&query)
+        }));
     }
+    hits.sort_by_key(|hit| std::cmp::Reverse(hit.timestamp));
     Ok(tool_ok(json!({
         "instance_id": instance.id,
         "query": arguments.get("query"),

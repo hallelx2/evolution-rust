@@ -9,6 +9,7 @@ use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use sha2::Sha256;
 use std::sync::Arc;
+use std::time::Duration;
 use tower::ServiceExt;
 use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -828,4 +829,99 @@ async fn text_with_line_breaks_quotes_and_escaped_emoji_is_stored() {
         assert_eq!(status, StatusCode::OK, "{id}: {body}");
         assert_eq!(body["inserted"], 1, "{id}");
     }
+}
+
+#[tokio::test]
+async fn search_finds_stored_text_and_nothing_of_other_tenants() {
+    let fixture = seed().await;
+    for (id, text) in [
+        ("s-1", "The Blue one, 100% sure"),
+        ("s-2", "a green one"),
+        ("s-3", "blue again"),
+    ] {
+        let secret = [("x-webhook-secret", fixture.secret_a.as_str())];
+        let payload = upsert_payload(id, text);
+        let sent = post_webhook(&fixture.app, &fixture.instance_a_id, &secret, &payload).await;
+        assert_eq!(sent.0, StatusCode::OK);
+    }
+    let path = format!(
+        "/api/inbound-messages?instance_id={}",
+        fixture.instance_a_id
+    );
+    let ids = |rows: Vec<Value>| -> Vec<String> {
+        let id = |row: &Value| row["provider_message_id"].as_str().unwrap().to_string();
+        rows.iter().map(id).collect()
+    };
+    let token = fixture.tenant_a_token.clone();
+    let blue = get(&fixture, &token, &format!("{path}&q=BLUE")).await;
+    let oldest_shown = blue[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(ids(blue), ["s-3", "s-1"]);
+    let next = format!("{path}&q=blue&limit=1&before={oldest_shown}");
+    assert_eq!(ids(get(&fixture, &token, &next).await), ["s-1"]);
+    // Signs that mean something to SQL are only text here.
+    assert_eq!(
+        ids(get(&fixture, &token, &format!("{path}&q=0%25")).await),
+        ["s-1"]
+    );
+    assert!(get(&fixture, &token, &format!("{path}&q=b_ue"))
+        .await
+        .is_empty());
+
+    let other = get(
+        &fixture,
+        &fixture.tenant_b_token,
+        "/api/inbound-messages?q=blue",
+    )
+    .await;
+    assert!(other.is_empty());
+    let empty = api(
+        &fixture.app,
+        "GET",
+        &format!("{path}&q=%20"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(empty.0, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn new_messages_arrive_while_waiting_and_none_are_missed() {
+    let fixture = seed().await;
+    let path = format!("/api/instances/{}/new-messages", fixture.instance_a_id);
+    let token = Some(fixture.tenant_a_token.as_str());
+    let (status, start) = api(&fixture.app, "GET", &path, token, None).await;
+    assert_eq!(status, StatusCode::OK, "{start}");
+    assert_eq!(start["messages"], json!([]));
+    let next = |cursor: &Value| format!("{path}?after={cursor}");
+
+    // Stored between two requests.
+    receive(&fixture, "n-1").await;
+    let (_, first) = api(&fixture.app, "GET", &next(&start["cursor"]), token, None).await;
+    assert_eq!(first["messages"][0]["provider_message_id"], "n-1");
+
+    // Stored while waiting.
+    let waiting = next(&first["cursor"]);
+    let started = std::time::Instant::now();
+    let ((_, second), ()) = tokio::join!(api(&fixture.app, "GET", &waiting, token, None), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        receive(&fixture, "n-2").await;
+    });
+    assert_eq!(second["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(second["messages"][0]["provider_message_id"], "n-2");
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    // Stopping answers whoever is still waiting.
+    let waiting = next(&second["cursor"]);
+    let ((status, last), ()) =
+        tokio::join!(api(&fixture.app, "GET", &waiting, token, None), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            fixture.store.stop_waiting();
+        });
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(last["messages"], json!([]));
+
+    let other = Some(fixture.tenant_b_token.as_str());
+    let (status, _) = api(&fixture.app, "GET", &next(&json!(0)), other, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }

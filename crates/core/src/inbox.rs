@@ -1,6 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{QueryBuilder, Row};
+use tokio::sync::broadcast;
 
 use crate::auth::generate_token;
 use crate::engine::{Content, MediaInfo};
@@ -121,7 +122,19 @@ pub struct InboundFilter {
     pub tenant_id: Option<TenantId>,
     pub instance_id: Option<InstanceId>,
     pub chat_id: Option<String>,
+    /// Text the message must contain, whatever the case of A to Z.
+    pub search: Option<String>,
     pub page: Page,
+}
+
+const NEW_MESSAGES_MAX: i64 = 200;
+
+/// Messages newer than a cursor, oldest first, and the cursor to ask with next.
+/// A cursor lower than the one asked with means messages were removed: start again.
+#[derive(Debug, Clone, Serialize)]
+pub struct NewMessages {
+    pub cursor: i64,
+    pub messages: Vec<InboundMessage>,
 }
 
 impl Store {
@@ -328,9 +341,92 @@ impl Store {
             query.push(" AND chat_id = ");
             query.push_bind(chat_id.clone());
         }
+        if let Some(search) = &filter.search {
+            let mut pattern = String::with_capacity(search.len() + 2);
+            pattern.push('%');
+            for letter in search.chars() {
+                if matches!(letter, '%' | '_' | '\\') {
+                    pattern.push('\\');
+                }
+                pattern.push(letter);
+            }
+            pattern.push('%');
+            query.push(" AND text LIKE ");
+            query.push_bind(pattern);
+            query.push(" ESCAPE '\\'");
+        }
         filter.page.push(&mut query, "inbound_messages");
         let rows = query.build().fetch_all(self.reader()).await?;
         rows.iter().map(inbound_from_row).collect()
+    }
+
+    /// Messages stored on a number after `after`, waiting up to `wait` for the
+    /// first. Without `after` it only says where to start.
+    pub async fn wait_for_messages(
+        &self,
+        scope: AuthScope,
+        instance_id: InstanceId,
+        after: Option<i64>,
+        wait: std::time::Duration,
+    ) -> Result<NewMessages> {
+        self.get_instance(scope, instance_id).await?;
+        // Listening starts before looking, so nothing falls in between.
+        let mut changes = self.changes();
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let found = self.messages_after(instance_id, after).await?;
+            let after = after.unwrap_or(found.cursor);
+            if !found.messages.is_empty() || found.cursor < after {
+                return Ok(found);
+            }
+            loop {
+                match tokio::time::timeout_at(deadline, changes.recv()).await {
+                    Ok(Ok(Some(changed))) if changed != instance_id => {}
+                    // Too many changes to follow: look again.
+                    Ok(Ok(Some(_)) | Err(broadcast::error::RecvError::Lagged(_))) => break,
+                    Ok(Ok(None) | Err(broadcast::error::RecvError::Closed)) | Err(_) => {
+                        return Ok(found);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn messages_after(
+        &self,
+        instance_id: InstanceId,
+        after: Option<i64>,
+    ) -> Result<NewMessages> {
+        let newest: i64 =
+            sqlx::query_scalar("SELECT COALESCE(MAX(rowid), 0) FROM inbound_messages")
+                .fetch_one(self.reader())
+                .await?;
+        let mut found = NewMessages {
+            cursor: newest,
+            messages: Vec::new(),
+        };
+        let Some(after) = after.filter(|after| *after < newest) else {
+            return Ok(found);
+        };
+        // The `+` keeps SQLite on the new rows instead of the number's whole history.
+        let rows = sqlx::query(
+            "SELECT rowid AS position, * FROM inbound_messages
+             WHERE rowid > ? AND rowid <= ? AND +instance_id = ? ORDER BY rowid LIMIT ?",
+        )
+        .bind(after)
+        .bind(newest)
+        .bind(instance_id.to_string())
+        .bind(NEW_MESSAGES_MAX)
+        .fetch_all(self.reader())
+        .await?;
+        if let Some(last) = rows
+            .last()
+            .filter(|_| rows.len() as i64 == NEW_MESSAGES_MAX)
+        {
+            found.cursor = last.try_get("position")?;
+        }
+        found.messages = rows.iter().map(inbound_from_row).collect::<Result<_>>()?;
+        Ok(found)
     }
 
     /// A message, its number, and what the engine needs to fetch its file.

@@ -340,7 +340,14 @@ export const api = {
     chat_id?: string;
     limit?: string;
     before?: string;
+    q?: string;
   }) => request<InboundMessage[]>(`/api/inbound-messages?${new URLSearchParams(query)}`),
+  /** Answers when a message arrives, or with none after half a minute. */
+  newMessages: (id: string, after: number | null, signal: AbortSignal) =>
+    request<{ cursor: number; messages: InboundMessage[] }>(
+      `/api/instances/${id}/new-messages${after === null ? "" : `?after=${after}`}`,
+      { signal },
+    ),
   recipientState: (id: string, recipient: string) =>
     request<RecipientState>(
       `/api/instances/${id}/recipient-state?recipient=${encodeURIComponent(recipient)}`,

@@ -381,6 +381,28 @@ async fn tools_call_list_instances_and_inbox_tools() {
         "a-1"
     );
 
+    // Stored earlier, and since forgotten by the engine.
+    sqlx::query(
+        "INSERT INTO inbound_messages
+         (id, organization_id, tenant_id, instance_id, provider_message_id, chat_id, text,
+          payload, created_at)
+         SELECT 'c1d5f0a4-7c1b-4b53-9d0e-0c7f6b1f0a01', organization_id, tenant_id, id, 'old-1',
+                '999@s.whatsapp.net', 'Alice asked last week', '{}', '2026-01-01T00:00:00+00:00'
+         FROM whatsapp_instances WHERE id = ?",
+    )
+    .bind(fixture.instance_a_id.to_string())
+    .execute(fixture.store.pool())
+    .await
+    .unwrap();
+    let find = json!({ "instance_id": fixture.instance_a_id, "query": "ALICE" });
+    let (_, search) = call_tool(&fixture, token, "search_messages", find).await;
+    let found = search["result"]["structuredContent"]["messages"].as_array();
+    let ids: Vec<_> = found.unwrap().iter().map(|hit| &hit["id"]).collect();
+    assert!(
+        ids.contains(&&json!("a-1")) && ids.contains(&&json!("old-1")),
+        "{ids:?}"
+    );
+
     let (status, notes) = call_tool(
         &fixture,
         token,
