@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { NAV, type View } from "./nav";
+import { Dialog } from "./parts";
 
 export function Palette({ onClose, onGo }: { onClose: () => void; onGo: (view: View) => void }) {
   const [query, setQuery] = useState("");
@@ -8,11 +9,15 @@ export function Palette({ onClose, onGo }: { onClose: () => void; onGo: (view: V
     item.label.toLowerCase().includes(query.toLowerCase()),
   );
   return (
-    <div className="fixed inset-0 z-30 flex items-start justify-center bg-black/40 pt-24">
-      <button className="absolute inset-0" onClick={onClose} aria-label="Close palette" />
-      <div className="card relative z-10 w-full max-w-lg p-3">
+    <Dialog
+      label="Jump to a view"
+      onClose={onClose}
+      className="mx-auto mt-24 w-[calc(100vw-2rem)] max-w-lg"
+    >
+      <div className="card p-3">
         <input
-          autoFocus
+          data-autofocus
+          aria-label="Search views"
           value={query}
           onChange={(event) => {
             setQuery(event.target.value);
@@ -47,6 +52,6 @@ export function Palette({ onClose, onGo }: { onClose: () => void; onGo: (view: V
           ))}
         </div>
       </div>
-    </div>
+    </Dialog>
   );
 }

@@ -359,7 +359,7 @@ function PairModal({
             }}
             aria-invalid={nameError !== null}
             aria-describedby={nameError ? "pair-name-error" : undefined}
-            autoFocus
+            data-autofocus
             className="input mt-2 w-full border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-sm"
             placeholder="Sales phone"
           />

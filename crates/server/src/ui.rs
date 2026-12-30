@@ -85,7 +85,8 @@ fn gzip_bytes(path: &str, data: &[u8]) -> Option<Bytes> {
 
 fn asset_response(path: &str, data: Cow<'static, [u8]>, headers: &HeaderMap) -> Response {
     let mime = mime_guess::from_path(path).first_or_octet_stream();
-    let gzip = accepts_gzip(headers)
+    // Fonts are already compressed.
+    let gzip = (accepts_gzip(headers) && !path.ends_with(".woff2"))
         .then(|| gzip_bytes(path, data.as_ref()))
         .flatten();
     let body = if let Some(compressed) = gzip.as_ref() {

@@ -45,7 +45,6 @@ export default function App() {
         event.preventDefault();
         setPalette((open) => !open);
       }
-      if (event.key === "Escape") setPalette(false);
     };
     const onResize = () => {
       if (window.innerWidth < 768) setCollapsed(true);
