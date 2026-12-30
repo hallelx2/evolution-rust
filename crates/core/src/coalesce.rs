@@ -1,13 +1,14 @@
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::error::{CoreError, Result};
-use crate::ids::InboundMessageId;
+use crate::ids::{InboundMessageId, InstanceId};
 use crate::inbox::{
     inbound_from_row, queue_deliveries, InboundMessage, InsertInboundResult, NewInboundMessage,
 };
 use crate::models::AuditLog;
+use crate::outreach::{utc_date_key, warmup_daily_cap};
 use crate::store::{remember_inbound, InboundDedup};
 use parking_lot::RwLock;
 use std::sync::Arc;
@@ -27,6 +28,12 @@ pub(crate) enum WriteOp {
         entry: Box<AuditLog>,
         details_json: String,
         reply: oneshot::Sender<Result<AuditLog>>,
+    },
+    CountSend {
+        instance_id: InstanceId,
+        already_sent: bool,
+        now: DateTime<Utc>,
+        reply: oneshot::Sender<Result<bool>>,
     },
     #[cfg(test)]
     FailBatch { reply: oneshot::Sender<Result<()>> },
@@ -97,6 +104,7 @@ async fn commit_batch(
 enum BatchReply {
     Inbound(InsertInboundResult),
     Audit(AuditLog),
+    CountSend(bool),
 }
 
 fn finish_ok(inbound_dedup: &Arc<RwLock<InboundDedup>>, op: WriteOp, reply: BatchReply) {
@@ -106,6 +114,9 @@ fn finish_ok(inbound_dedup: &Arc<RwLock<InboundDedup>>, op: WriteOp, reply: Batc
             let _ = tx.send(Ok(value));
         }
         (WriteOp::Audit { reply: tx, .. }, BatchReply::Audit(value)) => {
+            let _ = tx.send(Ok(value));
+        }
+        (WriteOp::CountSend { reply: tx, .. }, BatchReply::CountSend(value)) => {
             let _ = tx.send(Ok(value));
         }
         _ => {}
@@ -118,6 +129,12 @@ fn finish_err(op: WriteOp, message: &str) {
             let _ = reply.send(Err(CoreError::Invalid(message.to_string())));
         }
         WriteOp::Audit { reply, .. } => {
+            let _ = reply.send(Err(CoreError::Invalid(message.to_string())));
+        }
+        WriteOp::CountSend {
+            instance_id, reply, ..
+        } => {
+            tracing::error!(%instance_id, "a send was not counted: {message}");
             let _ = reply.send(Err(CoreError::Invalid(message.to_string())));
         }
         #[cfg(test)]
@@ -150,6 +167,16 @@ async fn apply_batch(writer: &SqlitePool, batch: &[WriteOp]) -> Result<Vec<Batch
                 } => {
                     apply_audit(&mut conn, entry, details_json).await?;
                     replies.push(BatchReply::Audit((**entry).clone()));
+                }
+                WriteOp::CountSend {
+                    instance_id,
+                    already_sent,
+                    now,
+                    ..
+                } => {
+                    let counted =
+                        apply_count_send(&mut conn, *instance_id, *already_sent, *now).await?;
+                    replies.push(BatchReply::CountSend(counted));
                 }
                 #[cfg(test)]
                 WriteOp::FailBatch { .. } => {
@@ -272,6 +299,48 @@ async fn apply_inbound(
         message,
         inserted: true,
     })
+}
+
+/// Checks the limit, starts a new day and counts, all on the only writer, so
+/// sends at the same moment can neither pass the limit nor reset each other's
+/// count. A send that is already out is counted whatever the limit or a pause
+/// says.
+async fn apply_count_send(
+    conn: &mut sqlx::sqlite::SqliteConnection,
+    instance_id: InstanceId,
+    already_sent: bool,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    let cap = if already_sent {
+        None
+    } else {
+        let row: Option<(Option<i64>, Option<DateTime<Utc>>)> = sqlx::query_as(
+            "SELECT daily_cap, warmup_started_at FROM instance_rate_limits WHERE instance_id = ?",
+        )
+        .bind(instance_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some((daily_cap, warmup_started_at)) = row else {
+            return Ok(false);
+        };
+        warmup_daily_cap(warmup_started_at, now, daily_cap)
+    };
+    // A send that waited past midnight counts towards the newer day.
+    let result = sqlx::query(
+        "UPDATE instance_rate_limits
+         SET sent_count = CASE WHEN sent_on_date >= ?1 THEN sent_count + 1 ELSE 1 END,
+             sent_on_date = MAX(COALESCE(sent_on_date, ''), ?1), updated_at = ?2
+         WHERE instance_id = ?3 AND (?5 OR (paused = 0 AND circuit_open = 0))
+           AND (?4 IS NULL OR CASE WHEN sent_on_date >= ?1 THEN sent_count ELSE 0 END < ?4)",
+    )
+    .bind(utc_date_key(now))
+    .bind(now.to_rfc3339())
+    .bind(instance_id.to_string())
+    .bind(cap)
+    .bind(already_sent)
+    .execute(&mut *conn)
+    .await?;
+    Ok(result.rows_affected() == 1)
 }
 
 pub(crate) async fn apply_audit(
@@ -505,5 +574,25 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, crate::error::CoreError::Forbidden));
+    }
+
+    #[tokio::test]
+    async fn a_send_that_waited_past_midnight_counts_towards_the_new_day() {
+        let (store, instance, _) = seed_store().await;
+        let defaults = crate::RateLimitDefaults {
+            daily_cap: Some(2),
+            ..Default::default()
+        };
+        let made = store.ensure_instance_rate_limit(&instance, &defaults).await;
+        made.unwrap();
+        let today = Utc::now();
+        let yesterday = today - chrono::Duration::days(1);
+        for (at, allowed) in [(today, true), (yesterday, true), (yesterday, false)] {
+            let counted = store.try_consume_daily_send(instance.id, at).await;
+            assert_eq!(counted.unwrap(), allowed);
+        }
+        let limit = store.get_instance_rate_limit(instance.id).await.unwrap();
+        assert_eq!(limit.sent_count, 2);
+        assert_eq!(limit.sent_on_date, Some(utc_date_key(today)));
     }
 }

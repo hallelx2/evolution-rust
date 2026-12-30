@@ -1494,34 +1494,7 @@ impl Store {
         instance_id: InstanceId,
         now: DateTime<Utc>,
     ) -> Result<bool> {
-        let limit = self.get_instance_rate_limit(instance_id).await?;
-        let cap = Self::effective_daily_cap(&limit, now);
-        let today = utc_date_key(now);
-        if limit.sent_on_date.as_deref() != Some(today.as_str()) {
-            sqlx::query(
-                "UPDATE instance_rate_limits
-                 SET sent_on_date = ?, sent_count = 0, updated_at = ?
-                 WHERE instance_id = ?",
-            )
-            .bind(&today)
-            .bind(now.to_rfc3339())
-            .bind(instance_id.to_string())
-            .execute(self.pool())
-            .await?;
-        }
-        let result = sqlx::query(
-            "UPDATE instance_rate_limits
-             SET sent_count = sent_count + 1, sent_on_date = ?, updated_at = ?
-             WHERE instance_id = ? AND sent_count < COALESCE(?, sent_count + 1)
-               AND paused = 0 AND circuit_open = 0",
-        )
-        .bind(&today)
-        .bind(now.to_rfc3339())
-        .bind(instance_id.to_string())
-        .bind(cap)
-        .execute(self.pool())
-        .await?;
-        Ok(result.rows_affected() == 1)
+        self.enqueue_count_send(instance_id, now).await
     }
 
     pub async fn record_send_success(&self, instance_id: InstanceId) -> Result<InstanceRateLimit> {

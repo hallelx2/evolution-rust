@@ -125,6 +125,36 @@ impl Store {
         .await
     }
 
+    /// Counts a send that no limit applies to, without waiting for the disk.
+    /// Writes keep their order, so the audit entry that follows lands with it
+    /// or after it.
+    pub async fn count_unlimited_send(&self, instance_id: InstanceId, now: DateTime<Utc>) {
+        let (reply, _) = oneshot::channel();
+        let op = WriteOp::CountSend {
+            instance_id,
+            already_sent: true,
+            now,
+            reply,
+        };
+        if self.write_tx.send(op).await.is_err() {
+            tracing::error!(%instance_id, "a send was not counted: the writer stopped");
+        }
+    }
+
+    pub(crate) async fn enqueue_count_send(
+        &self,
+        instance_id: InstanceId,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        self.enqueue_write(|reply| WriteOp::CountSend {
+            instance_id,
+            already_sent: false,
+            now,
+            reply,
+        })
+        .await
+    }
+
     pub(crate) fn cache_instance(&self, instance: WhatsAppInstance) {
         let mut cache = self.instance_cache.write();
         if cache.len() >= AUTH_CACHE_CAPACITY && !cache.contains_key(&instance.id) {

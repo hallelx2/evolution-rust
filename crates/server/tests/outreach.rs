@@ -506,6 +506,7 @@ async fn circuit_breaker_trips_on_disconnect_and_error_spike() {
         .await
         .unwrap();
     assert!(limit.circuit_open, "{limit:?}");
+    assert_eq!(limit.sent_count, 0, "failed sends must not use the limit");
 }
 
 #[tokio::test]

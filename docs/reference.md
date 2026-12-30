@@ -152,9 +152,11 @@ Per-instance controls (Overseer / TenantAdmin):
 page, or with `PATCH`: `{"daily_cap": 60}`, or `{"daily_cap": null}` for none.
 Warm-up is on while `warmup_started_at` holds its first day. WhatsApp can
 restrict a number that suddenly sends a lot, so turn it on for a new one. Tokens
-for one number cannot change its limits. The limit covers what
-the outbound worker sends. A direct send (`/messages`, `/actions`, MCP
-`send_message`) does not count (#57).
+for one number cannot change its limits. Every new message
+counts, whether the outbound worker or a direct send (`/messages`, `/actions`, MCP
+`stage_send` and `send_message`) sends it. Reactions, edits and deletes do not
+count, and nor does a send that certainly failed. Messages typed on the phone are
+not seen.
 
 While warm-up is on, the tiers shown in the UI come from `warmup_day` / `warmup_daily_cap` in
 `crates/core/src/outreach.rs` and `warmup_tier` in `crates/server/src/fleet.rs`:
@@ -385,8 +387,8 @@ Constants below are taken from `crates/core/src/anti_ban.rs`,
 `crates/core/src/outreach.rs`, and `crates/server/src/worker.rs`.
 
 **Warm-up ramp.** See the T1–T4 table above. The worker consumes one send
-from the warm-up-adjusted daily cap with `try_consume_daily_send`. The UTC
-date key resets `sent_count` at midnight UTC.
+from the warm-up-adjusted daily cap with `try_consume_daily_send`. Direct
+sends use the same count. The first send after midnight UTC starts it again.
 
 **Burst-and-rest pacing** (`BurstRestConfig::default`):
 
@@ -701,8 +703,9 @@ curl -sS -X POST http://127.0.0.1:8080/api/instances/$INSTANCE/actions \
   -d '{"to":"+234 801 234 5678","action":{"type":"poll","question":"When?","options":["Mon","Tue"]}}'
 ```
 
-A paused number, a tripped breaker or an opted-out contact refuses every
-direct send with `409`, over REST and MCP. Deleting a message still works.
+A paused number, a tripped breaker, an opted-out contact or a used-up daily limit
+refuses a direct send: `409` over REST, a tool result with `isError: true` over MCP. The limit leaves reactions and
+edits alone. Deleting a message still works.
 An opt-out holds however the number is written (`+234 801…`, `234801…`,
 `234801…@s.whatsapp.net`).
 

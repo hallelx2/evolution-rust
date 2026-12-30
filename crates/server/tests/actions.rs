@@ -2,7 +2,7 @@
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use evolution_core::{AuthScope, MockEngine, Store, WhatsAppInstance};
+use evolution_core::{AuthScope, MockEngine, RateLimitDefaults, Store, WhatsAppInstance};
 use evolution_server::{app, AppState};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
@@ -314,4 +314,109 @@ async fn a_pause_and_an_opt_out_stop_every_direct_send() {
     let (status, body) = fixture.act(admin, delete).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert_eq!(fixture.sent().await, 0);
+}
+
+impl Fixture {
+    async fn limit(&self, cap: Option<i64>) {
+        let defaults = RateLimitDefaults {
+            daily_cap: cap,
+            ..RateLimitDefaults::default()
+        };
+        let line = &self.line;
+        let made = self.store.ensure_instance_rate_limit(line, &defaults).await;
+        made.unwrap();
+        let set = self
+            .store
+            .configure_instance_rate_limit(line.id, &defaults, None);
+        set.await.unwrap();
+    }
+
+    async fn counted(&self) -> i64 {
+        let limit = self.store.get_instance_rate_limit(self.line.id).await;
+        limit.unwrap().sent_count
+    }
+}
+
+/// Direct sends used to ignore the daily limit (#57).
+#[tokio::test]
+async fn every_direct_send_counts_towards_the_daily_limit() {
+    let fixture = seed().await;
+    let admin = fixture.admin.as_str();
+    let policy = fixture
+        .store
+        .set_auto_send_policy(fixture.tenant, fixture.line.id, true);
+    policy.await.unwrap();
+    fixture.limit(Some(4)).await;
+
+    let text = json!({ "to": TO, "text": "hi" });
+    let action = json!({ "to": TO, "action": { "type": "text", "text": "hi" } });
+    let (status, first) = fixture.call(admin, "POST", "messages", text.clone()).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = fixture.call(admin, "POST", "actions", action.clone()).await;
+    assert_eq!(status, StatusCode::CREATED);
+    fixture.tool(admin, "stage_send", text.clone()).await;
+    fixture.tool(admin, "send_message", action.clone()).await;
+    assert_eq!((fixture.sent().await, fixture.counted().await), (4, 4));
+
+    for (path, body) in [("messages", &text), ("actions", &action)] {
+        let (status, body) = fixture.call(admin, "POST", path, body.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{path}: {body}");
+        assert!(body["message"].as_str().unwrap().contains("daily limit"));
+    }
+    for (tool, arguments) in [("stage_send", &text), ("send_message", &action)] {
+        let answer = fixture.tool(admin, tool, arguments.clone()).await;
+        assert_eq!(answer["result"]["isError"], true, "{tool}: {answer}");
+        assert!(answer.to_string().contains("daily limit"), "{answer}");
+    }
+    assert_eq!((fixture.sent().await, fixture.counted().await), (4, 4));
+
+    // Changing a message that is already there is not another message.
+    let id = first["id"].as_str().unwrap();
+    for action in [
+        json!({ "type": "edit", "message_id": id, "text": "hello" }),
+        json!({ "type": "reaction", "message": { "id": id, "from_me": true }, "emoji": "👍" }),
+        json!({ "type": "delete", "message": { "id": id, "from_me": true } }),
+    ] {
+        let (status, body) = fixture.act(admin, action).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    assert_eq!(fixture.counted().await, 4);
+
+    fixture.limit(None).await;
+    let (status, _) = fixture.call(admin, "POST", "messages", text).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(fixture.counted().await, 5, "counted with no limit too");
+}
+
+#[tokio::test]
+async fn simultaneous_direct_sends_cannot_pass_the_limit() {
+    let fixture = seed().await;
+    fixture.limit(Some(5)).await;
+    // The first sends of a new day all find yesterday's count.
+    sqlx::query("UPDATE instance_rate_limits SET sent_on_date = '2020-01-01', sent_count = 5")
+        .execute(fixture.store.pool())
+        .await
+        .unwrap();
+    let text = json!({ "to": TO, "text": "hi" });
+    let sends = (0..30).map(|_| fixture.call(&fixture.admin, "POST", "messages", text.clone()));
+    let answers = futures_util::future::join_all(sends).await;
+    let accepted = answers.iter().filter(|(s, _)| *s == StatusCode::CREATED);
+    assert_eq!(accepted.count(), 5);
+    assert_eq!((fixture.sent().await, fixture.counted().await), (5, 5));
+}
+
+#[tokio::test]
+async fn a_send_that_never_left_gives_its_place_back() {
+    let fixture = seed().await;
+    fixture.limit(Some(1)).await;
+    let text = json!({ "to": TO, "text": "hi" });
+    fixture.mock.set_send_failure("line-a", true).await;
+    let (status, _) = fixture
+        .call(&fixture.admin, "POST", "messages", text.clone())
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(fixture.counted().await, 0);
+    fixture.mock.set_send_failure("line-a", false).await;
+    let (status, _) = fixture.call(&fixture.admin, "POST", "messages", text).await;
+    assert_eq!(status, StatusCode::CREATED);
 }

@@ -116,6 +116,14 @@ impl Outgoing {
         }
     }
 
+    /// False when it only changes a message that is already there.
+    pub fn is_new_message(&self) -> bool {
+        !matches!(
+            self,
+            Self::Reaction { .. } | Self::Edit { .. } | Self::Delete { .. }
+        )
+    }
+
     /// How a new message reads in a message list. `None` when it changes an
     /// existing message instead.
     pub(crate) fn preview(&self) -> Option<String> {

@@ -57,9 +57,10 @@ docker run --rm -p 127.0.0.1:8080:8080 -e WHATSAPP_ENGINE=mock -e BOOTSTRAP_SECR
 - **Campaigns and a calendar**, with templates, steps and scheduling.
 - **Approvals.** What an agent or a rule writes waits for a person.
   You can let rules reply by themselves, one number at a time.
-- **Sending rules** for campaigns, approved and automatic messages: daily limit,
-  warm-up, quiet hours, a wait between messages to the same person, opt-outs, a
-  pause when nobody replies, and one switch that stops everything.
+- **Sending rules.** A daily limit, a warm-up, opt-outs and one switch that stops
+  everything cover every message. Campaigns, approved and automatic messages also
+  keep quiet hours, wait between messages to the same person, and pause when
+  nobody replies.
 - **Signed webhooks** in, retried webhooks out, and an audit log that cannot be edited.
 
 ![The Inbox](docs/inbox.png)
@@ -95,9 +96,8 @@ curl -X POST http://localhost:8080/api/instances/$INSTANCE/messages \
   -d '{"to": "+15551234567", "text": "Hello"}'
 ```
 
-This needs a team or organisation token and sends at once. It respects pause and
-opt-outs, but not the daily limit or quiet hours
-([#57](https://github.com/hallelx2/evolution-rust/issues/57)).
+This needs a team or organisation token and sends at once. It respects pause,
+opt-outs and the daily limit, but not quiet hours.
 [Every endpoint](docs/reference.md#rest-api-and-webhooks).
 
 ## Against Evolution API

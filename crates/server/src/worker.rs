@@ -522,16 +522,16 @@ async fn process_one_job(
         Err(err) => {
             let message = err.to_string();
             // An unconfirmed send may have been delivered: fail it, never repeat it.
-            let retry = !matches!(
-                err,
-                EngineError::Unconfirmed(_) | EngineError::Parse(_) | EngineError::Invalid(_)
-            );
+            let retry = !err.may_have_sent() && !matches!(err, EngineError::Invalid(_));
             state
                 .store
                 .mark_job_failed(job.id, job.tenant_id, &message, retry)
                 .await?;
             if !retry {
                 complete_campaign_if_drained(state, job).await?;
+            }
+            if !err.may_have_sent() {
+                state.store.refund_daily_send(job.instance_id, now).await?;
             }
             let updated = state
                 .store
