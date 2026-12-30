@@ -1,0 +1,32 @@
+name: Something is broken
+description: It did not do what it should
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Remove phone numbers, messages and tokens from anything you paste. Report security problems privately, under Security.
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we see it ourselves?
+    validations:
+      required: true
+  - type: dropdown
+    id: engine
+    attributes:
+      label: Which WhatsApp connection?
+      options: [Built in, Evolution API, Simulated, Not sure]
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Version and logs
+      description: How you run it, and the lines from `docker compose logs` around the problem
+      render: text

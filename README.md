@@ -160,7 +160,9 @@ Needs Rust 1.85 or newer. The web page is in `ui/`; after changing it, run
 `npm ci && npm run build` there and commit `ui/dist`. How it is built is in the
 [reference](docs/reference.md#architecture).
 
-Pull requests are welcome; for anything large, open an issue first. Please report
+Pull requests are welcome: [CONTRIBUTING.md](CONTRIBUTING.md) says how, and
+[good first issues](https://github.com/hallelx2/evolution-rust/labels/good%20first%20issue)
+are a place to start. Please report
 security problems [privately](https://github.com/hallelx2/evolution-rust/security/advisories/new),
 not in an issue.
 
