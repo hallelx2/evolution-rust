@@ -1,4 +1,4 @@
-import { useEffect, type ReactNode } from "react";
+import { useLayoutEffect, useRef, type ReactNode } from "react";
 
 export function Hero({ title, copy }: { title: string; copy: string }) {
   return (
@@ -93,65 +93,84 @@ export function Tiny({ children, onClick }: { children: ReactNode; onClick: () =
   );
 }
 
-function useEscape(onClose: () => void) {
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
-}
-
-export function Modal({
-  title,
+/**
+ * The browser's own modal dialog: the page behind cannot be reached, Escape
+ * closes only the top one, and focus goes back to whatever opened it.
+ */
+export function Dialog({
+  label,
   onClose,
+  className = "",
   children,
 }: {
-  title: string;
+  label: string;
   onClose: () => void;
+  className?: string;
   children: ReactNode;
 }) {
-  useEscape(onClose);
+  const ref = useRef<HTMLDialogElement>(null);
+  // Layout effects are undone while the element is still on the page, which
+  // closing needs in order to hand focus back.
+  useLayoutEffect(() => {
+    const dialog = ref.current;
+    dialog?.showModal();
+    dialog?.querySelector<HTMLElement>("[data-autofocus]")?.focus();
+    return () => dialog?.close();
+  }, []);
   return (
-    <div className="fixed inset-0 z-20 flex items-center justify-center bg-black/40 p-4">
-      <button className="absolute inset-0" onClick={onClose} aria-label="Close" />
-      <div className="card relative z-10 w-full max-w-md p-4">
-        <div className="mb-3 flex items-center justify-between">
-          <h2 className="text-sm font-semibold">{title}</h2>
-          <button onClick={onClose} className="text-xs text-[var(--text-3)]">
-            Close
-          </button>
-        </div>
-        {children}
-      </div>
+    <dialog
+      ref={ref}
+      aria-label={label}
+      className={`dialog ${className}`}
+      onCancel={(event) => {
+        event.preventDefault();
+        onClose();
+      }}
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      {children}
+    </dialog>
+  );
+}
+
+function DialogHeader({ title, onClose }: { title: string; onClose: () => void }) {
+  return (
+    <div className="mb-3 flex items-center justify-between">
+      <h2 className="text-sm font-semibold">{title}</h2>
+      <button type="button" onClick={onClose} className="text-xs text-[var(--text-3)]">
+        Close
+      </button>
     </div>
   );
 }
 
-export function Drawer({
-  title,
-  onClose,
-  children,
-}: {
-  title: string;
-  onClose: () => void;
-  children: ReactNode;
-}) {
-  useEscape(onClose);
+type DialogProps = { title: string; onClose: () => void; children: ReactNode };
+
+export function Modal({ title, onClose, children }: DialogProps) {
   return (
-    <div className="fixed inset-0 z-20 flex justify-end bg-black/40">
-      <button className="flex-1" onClick={onClose} aria-label="Close drawer" />
-      <aside className="h-full w-full max-w-[520px] border-l border-[var(--line)] bg-[var(--surface)] p-4">
-        <div className="mb-3 flex items-center justify-between">
-          <h2 className="text-sm font-semibold">{title}</h2>
-          <button onClick={onClose} className="text-xs text-[var(--text-3)]">
-            Close
-          </button>
-        </div>
+    <Dialog
+      label={title}
+      onClose={onClose}
+      className="m-auto max-h-[calc(100vh-2rem)] w-[calc(100vw-2rem)] max-w-md overflow-y-auto"
+    >
+      <div className="card p-4">
+        <DialogHeader title={title} onClose={onClose} />
         {children}
-      </aside>
-    </div>
+      </div>
+    </Dialog>
+  );
+}
+
+export function Drawer({ title, onClose, children }: DialogProps) {
+  return (
+    <Dialog label={title} onClose={onClose} className="ml-auto h-full max-h-none w-full max-w-[520px]">
+      <div className="h-full overflow-y-auto border-l border-[var(--line)] bg-[var(--surface)] p-4">
+        <DialogHeader title={title} onClose={onClose} />
+        {children}
+      </div>
+    </Dialog>
   );
 }
 
