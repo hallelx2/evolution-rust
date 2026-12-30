@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -5,7 +7,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use evolution_core::{
     AuthContext, Content, InboundFilter, InboundMessage, InstanceId, MediaInfo, NewInboundMessage,
-    Page, PairingCode, PairingQr, TenantId, WebhookSubscription,
+    NewMessages, Page, PairingCode, PairingQr, TenantId, WebhookSubscription,
 };
 use hmac::{Hmac, Mac};
 use serde::de::IgnoredAny;
@@ -18,6 +20,10 @@ use crate::error::{ApiError, ApiResult};
 use crate::AppState;
 
 type HmacSha256 = Hmac<Sha256>;
+
+const MAX_SEARCH: usize = 200;
+/// Shorter than the minute after which most proxies give up on a silent request.
+const NEW_MESSAGES_WAIT: Duration = Duration::from_secs(25);
 
 pub fn public_router() -> Router<AppState> {
     Router::new().route(
@@ -34,6 +40,10 @@ pub fn api_router() -> Router<AppState> {
         )
         .route("/api/webhooks/deliveries", get(list_deliveries))
         .route("/api/inbound-messages", get(list_inbound_messages))
+        .route(
+            "/api/instances/{instance_id}/new-messages",
+            get(new_messages),
+        )
         .route(
             "/api/instances/{instance_id}/webhook-secret",
             post(rotate_webhook_secret),
@@ -121,6 +131,7 @@ struct TenantQuery {
     tenant_id: Option<String>,
     instance_id: Option<String>,
     chat_id: Option<String>,
+    q: Option<String>,
     limit: Option<u32>,
     before: Option<String>,
 }
@@ -140,6 +151,13 @@ async fn list_inbound_messages(
         .as_deref()
         .map(parse_instance_id)
         .transpose()?;
+    let search = query.q.map(|text| text.trim().to_string());
+    if search
+        .as_ref()
+        .is_some_and(|text| text.is_empty() || text.chars().count() > MAX_SEARCH)
+    {
+        return Err(ApiError::bad_request("q must hold 1 to 200 characters"));
+    }
     Ok(Json(
         state
             .store
@@ -149,12 +167,41 @@ async fn list_inbound_messages(
                     tenant_id,
                     instance_id,
                     chat_id: query.chat_id,
+                    search,
                     page: Page {
                         limit: query.limit,
                         before: query.before,
                     },
                 },
             )
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct NewMessagesQuery {
+    after: Option<i64>,
+}
+
+/// Answers as soon as a message is stored, or with none after a while. The
+/// caller asks again, so its token is checked every time and nothing is missed
+/// between two requests.
+async fn new_messages(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(instance_id): Path<String>,
+    Query(query): Query<NewMessagesQuery>,
+) -> ApiResult<Json<NewMessages>> {
+    let instance_id = parse_instance_id(&instance_id)?;
+    let wait = if query.after.is_some() {
+        NEW_MESSAGES_WAIT
+    } else {
+        Duration::ZERO
+    };
+    let store = &state.store;
+    Ok(Json(
+        store
+            .wait_for_messages(auth.scope, instance_id, query.after, wait)
             .await?,
     ))
 }

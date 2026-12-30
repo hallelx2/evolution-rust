@@ -297,7 +297,7 @@ Registered tools (`tools/list` order):
 | `pause_campaign` | Pause a sending campaign |
 | `plan_calendar_slots` | Plan one or more calendar slots |
 | `reschedule_slot` | Move a slot that has not been queued or sent |
-| `search_messages` | Case-insensitive substring search on an owned instance |
+| `search_messages` | Case-insensitive substring search over an owned instance's stored messages, newest first |
 | `send_message` | Any chat action, at once. Administrators only, and only with auto-send enabled. Requests are limited to 2 MB, so send larger files over REST |
 | `set_presence` | Typing or recording indicator. Administrators only |
 | `stage_send` | Stage outbound text as a draft unless auto-send is enabled |
@@ -714,7 +714,8 @@ An opt-out holds however the number is written (`+234 801…`, `234801…`,
 
 | Method | Path | Notes |
 |---|---|---|
-| `GET` | `/api/inbound-messages` | Optional `tenant_id`, `instance_id`, `chat_id`, `limit`, `before` |
+| `GET` | `/api/inbound-messages` | Optional `tenant_id`, `instance_id`, `chat_id`, `limit`, `before`, and `q` for text the message must contain (1 to 200 characters, any case of A to Z) |
+| `GET` | `/api/instances/{instance_id}/new-messages` | Waits up to 25 seconds for a message newer than `after`, then answers with `messages` and the `cursor` to ask with next. Without `after`, only the cursor. A cursor lower than the one sent means messages were removed: load again |
 | `GET` | `/api/inbound-messages/{message_id}/media` | The file of a received message, up to 16 MB |
 | `POST` | `/api/instances/{instance_id}/stage-send` | Draft outbound (`to`, `text`); InstanceAgent allowed |
 | `GET` | `/api/instances/{instance_id}/recipient-state?recipient=` | Opt-out and cooldown |

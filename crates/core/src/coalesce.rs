@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::error::{CoreError, Result};
 use crate::ids::{InboundMessageId, InstanceId};
@@ -59,6 +59,7 @@ impl WriteOp {
 pub(crate) fn spawn_writer(
     writer: SqlitePool,
     inbound_dedup: Arc<RwLock<InboundDedup>>,
+    changes: broadcast::Sender<Option<InstanceId>>,
     mut rx: mpsc::Receiver<WriteOp>,
 ) {
     tokio::spawn(async move {
@@ -71,19 +72,20 @@ pub(crate) fn spawn_writer(
                     Err(_) => break,
                 }
             }
-            commit_batch(&inbound_dedup, &writer, batch).await;
+            commit_batch(&inbound_dedup, &changes, &writer, batch).await;
         }
     });
 }
 
 async fn commit_batch(
     inbound_dedup: &Arc<RwLock<InboundDedup>>,
+    changes: &broadcast::Sender<Option<InstanceId>>,
     writer: &SqlitePool,
     batch: Vec<WriteOp>,
 ) {
     if let Ok(replies) = apply_batch(writer, &batch).await {
         for (op, reply) in batch.into_iter().zip(replies) {
-            finish_ok(inbound_dedup, op, reply);
+            finish_ok(inbound_dedup, changes, op, reply);
         }
         return;
     }
@@ -93,7 +95,7 @@ async fn commit_batch(
         match apply_batch(writer, std::slice::from_ref(&op)).await {
             Ok(mut replies) => {
                 if let Some(reply) = replies.pop() {
-                    finish_ok(inbound_dedup, op, reply);
+                    finish_ok(inbound_dedup, changes, op, reply);
                 }
             }
             Err(err) => finish_err(op, &err.to_string()),
@@ -107,10 +109,19 @@ enum BatchReply {
     CountSend(bool),
 }
 
-fn finish_ok(inbound_dedup: &Arc<RwLock<InboundDedup>>, op: WriteOp, reply: BatchReply) {
+fn finish_ok(
+    inbound_dedup: &Arc<RwLock<InboundDedup>>,
+    changes: &broadcast::Sender<Option<InstanceId>>,
+    op: WriteOp,
+    reply: BatchReply,
+) {
     match (op, reply) {
         (WriteOp::Inbound { reply: tx, .. }, BatchReply::Inbound(value)) => {
             remember_inbound(inbound_dedup, &value.message);
+            if value.inserted {
+                // Fails only when nobody is listening.
+                let _ = changes.send(Some(value.message.instance_id));
+            }
             let _ = tx.send(Ok(value));
         }
         (WriteOp::Audit { reply: tx, .. }, BatchReply::Audit(value)) => {

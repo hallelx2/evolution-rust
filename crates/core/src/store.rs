@@ -6,7 +6,7 @@ use sqlx::{Row, SqlitePool};
 use std::collections::{HashMap, VecDeque};
 use std::str::FromStr;
 use std::sync::Arc;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::auth::{generate_token, hash_token, hash_token_bytes};
 use crate::coalesce::{spawn_writer, WriteOp, WRITE_QUEUE_CAPACITY};
@@ -27,6 +27,8 @@ use crate::models::{
 
 const AUTH_CACHE_CAPACITY: usize = 4096;
 const INBOUND_DEDUP_CAPACITY: usize = 4096;
+/// A listener that falls further behind reads the database instead.
+const CHANGE_CAPACITY: usize = 256;
 
 type InboundDedupKey = (InstanceId, String);
 
@@ -40,6 +42,7 @@ pub struct Store {
     subscription_cache: Arc<RwLock<FxHashMap<TenantId, Vec<WebhookSubscription>>>>,
     inbound_dedup: Arc<RwLock<InboundDedup>>,
     write_tx: mpsc::Sender<WriteOp>,
+    changes: broadcast::Sender<Option<InstanceId>>,
 }
 
 #[derive(Default)]
@@ -81,8 +84,14 @@ impl Store {
             subscription_cache: Arc::new(RwLock::new(FxHashMap::default())),
             inbound_dedup: Arc::new(RwLock::new(InboundDedup::default())),
             write_tx,
+            changes: broadcast::channel(CHANGE_CAPACITY).0,
         };
-        spawn_writer(store.writer.clone(), store.inbound_dedup.clone(), write_rx);
+        spawn_writer(
+            store.writer.clone(),
+            store.inbound_dedup.clone(),
+            store.changes.clone(),
+            write_rx,
+        );
         Ok(store)
     }
 
@@ -100,6 +109,17 @@ impl Store {
 
     pub fn reader(&self) -> &SqlitePool {
         &self.reader
+    }
+
+    /// The number each newly stored message belongs to. `None` means the server
+    /// is stopping, so nobody should wait any longer.
+    pub(crate) fn changes(&self) -> broadcast::Receiver<Option<InstanceId>> {
+        self.changes.subscribe()
+    }
+
+    /// Answers everyone waiting for a message, so that they do not hold up a stop.
+    pub fn stop_waiting(&self) {
+        let _ = self.changes.send(None);
     }
 
     pub(crate) fn cached_inbound_message(

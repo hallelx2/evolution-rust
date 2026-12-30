@@ -60,7 +60,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     tracing::info!("listening on {bind_addr}");
-    let server = axum::serve(listener, app(state)).with_graceful_shutdown(stop_signal());
+    let server = axum::serve(listener, app(state)).with_graceful_shutdown(async move {
+        stop_signal().await;
+        store.stop_waiting();
+    });
     tokio::select! {
         done = server => done?,
         () = async { stop_signal().await; tokio::time::sleep(DRAIN).await } => {
