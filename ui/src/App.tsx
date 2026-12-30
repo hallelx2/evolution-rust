@@ -2789,9 +2789,11 @@ function QuietEditor({
   const [end, setEnd] = useState(String(limit.quiet_hours_end ?? ""));
   const [tz, setTz] = useState(limit.timezone);
   const [error, setError] = useState<string | null>(null);
+  // Older versions could save a window the worker ignores, such as 22 to 24.
+  const inDay = (hour: number | null) => hour !== null && hour >= 0 && hour <= 23;
   const on =
-    limit.quiet_hours_start !== null &&
-    limit.quiet_hours_end !== null &&
+    inDay(limit.quiet_hours_start) &&
+    inDay(limit.quiet_hours_end) &&
     limit.quiet_hours_start !== limit.quiet_hours_end;
 
   async function submit(event: FormEvent) {
